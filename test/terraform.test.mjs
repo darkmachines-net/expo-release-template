@@ -1,4 +1,4 @@
-/** @file Exercise isolated Terraform, encrypted plans and confidential failure recovery, no-op detection and approval boundaries offline under the staged release contract. */
+/** @file Exercise isolated Terraform, encrypted plans and confidential failure recovery, no-op detection and approval boundaries offline with a fixed dispatch actor. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -67,6 +67,7 @@ test('empty diff skips apply and needs neither provider credentials nor new vari
 
 test('a retried workflow plan restores authenticated change outputs and review text without running Terraform', t => {
   const f = fixture(t, 0), state = path.join(f.root, 'state'), directory = path.join(f.root, 'artifacts/terraform');
+  f.value.actor = 'operator';
   delete f.value.config.mobile.platforms; f.value.terraform = true; f.value.operations.push('production/apply/terraform');
   writeFixture(f.root, f.value.config); f.value.config = loadConfig(f.root);
   planTerraform(f.root, f.value, directory, f.env, f.execute);
@@ -74,7 +75,7 @@ test('a retried workflow plan restores authenticated change outputs and review t
   const output = path.join(f.root, 'output'), summary = path.join(f.root, 'summary');
   run(process.execPath, [fileURLToPath(new URL('../bin/worker.mjs', import.meta.url)), 'terraform-plan', f.root, state], {
     cwd: f.root, env: { ...process.env, TERRAFORM_PLAN_KEY: f.env.TERRAFORM_PLAN_KEY, TERRAFORM_VARS_JSON: 'invalid',
-      GITHUB_REF_PROTECTED: 'true', GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', GITHUB_REPOSITORY: f.value.repository,
+      GITHUB_ACTOR: f.value.actor, GITHUB_REF_PROTECTED: 'true', GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', GITHUB_REPOSITORY: f.value.repository,
       GITHUB_SHA: f.value.source, TOOLKIT_SHA: f.value.toolkit, GITHUB_RUN_ID: f.value.run, GITHUB_RUN_ATTEMPT: '2',
       RELEASE_OVERRIDE: 'fixture', RELEASE_PROFILE: 'production', RELEASE_REUSE: 'true', GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary }
   });
