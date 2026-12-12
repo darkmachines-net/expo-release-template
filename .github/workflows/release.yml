@@ -1,4 +1,4 @@
-# Prepare development candidates before beta approval, then delegate serialized infrastructure and application delivery.
+# Replace pending beta reviews only after Dev preparation succeeds and serialize approved delivery separately.
 name: Release Expo application
 on:
   workflow_call:
@@ -49,6 +49,10 @@ jobs:
     needs: [context, development]
     if: needs.context.outputs.continuous == 'true'
     runs-on: ubuntu-latest
+    # Only this gate competes. Preparing a candidate or running delivery never cancels another release.
+    concurrency:
+      group: expo-beta-review-${{ github.ref }}-${{ needs.context.outputs.approval }}
+      cancel-in-progress: true
     environment:
       name: ${{ needs.context.outputs.approval }}
       url: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}

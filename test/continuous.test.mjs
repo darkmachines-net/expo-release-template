@@ -1,4 +1,4 @@
-/** @file Verify conditional Dev preparation, independent successful baselines, retry isolation and the beta promotion barrier. */
+/** @file Verify conditional Dev preparation, independent successful baselines, retry isolation and replacement of pending beta reviews. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -96,6 +96,12 @@ test('development succeeds before the approval gate and no beta/server job can b
   assert.equal(jobs.development.with.operation, 'auto');
   assert.equal(jobs.development.strategy['fail-fast'], false);
   assert.deepEqual(jobs['approve-beta'].needs, ['context', 'development']);
+  assert.equal(jobs['approve-beta'].if, "needs.context.outputs.continuous == 'true'");
+  assert.deepEqual(jobs['approve-beta'].concurrency, {
+    group: 'expo-beta-review-${{ github.ref }}-${{ needs.context.outputs.approval }}',
+    'cancel-in-progress': true,
+  });
+  assert.deepEqual(Object.keys(jobs).filter(id => jobs[id].concurrency), ['approve-beta']);
   assert.equal(jobs['approve-beta'].environment.name, '${{ needs.context.outputs.approval }}');
   assert.equal(jobs.delivery.uses, './.github/workflows/delivery.yml');
   const allowed = new Function('needs', 'cancelled', `return (${jobs.delivery.if.replaceAll('needs.approve-beta', 'needs.approval')});`);
