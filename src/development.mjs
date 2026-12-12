@@ -1,4 +1,4 @@
-/** @file Select development candidates, reconcile compatible clients, bind trusted artifacts and publish current-source previews. */
+/** @file Prepare protected automatic updates and isolated manual previews with per-platform evidence. */
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -34,13 +34,13 @@ export function resolveDevelopmentSource(root, requested, fallback) {
   }
 }
 
-/** Pin a preview source or a default-branch-only channel update without reserving release versions. */
+/** Pin an isolated preview or automatic default-branch update without release reservations. */
 export function developmentPlan(config, identity, { source = identity.source, operation, platform, attempt, channel = '' }) {
   developmentProvider(config);
   assert(/^[a-f0-9]{40}$/.test(source), 'Development source must be a full commit SHA.');
   assert(['build', 'update', 'auto'].includes(operation) && config.development.platforms.includes(platform), 'Unsupported development operation or platform.');
   assert(/^[1-9]\d*$/.test(attempt), 'Invalid workflow attempt.');
-  assert(operation !== 'auto' || channel && config.development.promotionEnvironment, 'Automatic development requires a channel and promotion gate.');
+  assert(operation !== 'auto' || channel, 'Automatic development requires a channel.');
   assert(!channel || channel === config.development.channel && ['update', 'auto'].includes(operation) && source === identity.source
     && !Object.values(config.profiles).some(profile => profile.channel === channel), 'Channel updates require the configured development destination and workflow commit.');
   return { ...identity, config, source, workflowSource: identity.source, operation, platform,
@@ -119,15 +119,16 @@ export function publishDevelopment(plan, directory, command = eas, build) {
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 
-/** Execute manual previews or protected push updates; source export never receives an Expo token. */
+/** Authorize shared-channel updates only on pushes and isolate manual sources from automatic success baselines. */
 export async function developmentWorker(phase, root, state) {
   const file = path.join(state, 'development.json');
   if (phase === 'context') {
     const config = loadConfig(root), identity = hostedIdentity(config, process.env, ['workflow_dispatch', 'push']);
     verifyPins(root, identity.toolkit);
-    assert(process.env.GITHUB_EVENT_NAME !== 'push' || process.env.PREVIEW_CHANNEL, 'Push updates require a development channel.');
+    const auto = process.env.GITHUB_EVENT_NAME === 'push';
+    assert(auto === (process.env.PREVIEW_OPERATION === 'auto'), 'Automatic development requires a push.');
     const plan = process.env.RELEASE_REUSE === 'true' ? readJson(file) : developmentPlan(config, identity, { source: resolveDevelopmentSource(root, process.env.PREVIEW_SOURCE, identity.source),
-      operation: process.env.PREVIEW_OPERATION, platform: process.env.PREVIEW_PLATFORM, attempt: process.env.GITHUB_RUN_ATTEMPT, channel: process.env.PREVIEW_CHANNEL });
+      operation: process.env.PREVIEW_OPERATION, platform: process.env.PREVIEW_PLATFORM, attempt: process.env.GITHUB_RUN_ATTEMPT, channel: auto ? config.development.channel : undefined });
     assert(plan.workflowSource === identity.source && plan.toolkit === identity.toolkit && plan.run === identity.run, 'Restored development context differs.');
     if (plan.operation === 'auto' && process.env.RELEASE_REUSE !== 'true') plan.history = await developmentHistory(github(config.repository), plan);
     if (process.env.RELEASE_REUSE !== 'true') writeJson(file, plan);

@@ -1,4 +1,4 @@
-/** @file Require file overviews and named callable documentation, including exported and returned APIs. */
+/** @file Require source and test file overviews and named callable documentation, including exported and returned APIs. */
 import jsdoc from 'eslint-plugin-jsdoc';
 
 export default [
@@ -21,6 +21,4 @@ export default [
       }],
     },
   },
-  // Expo evaluates these consumer configuration entrypoints through CommonJS.
-  { files: ['examples/expo-only/app.config.js'], languageOptions: { sourceType: 'commonjs' } },
 ];

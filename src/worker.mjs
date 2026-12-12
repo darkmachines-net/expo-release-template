@@ -1,14 +1,14 @@
-/** @file Resume immutable release plans and require reviewed Terraform success before protected application delivery. */
+/** @file Execute manual release phases with separately pinned workflow and application source identities. */
 import fs from 'node:fs';
 import path from 'node:path';
 import { assert } from './engine.mjs';
-import { loadConfig, verifyPins, verifyPlan, targetBuilder, nativeMatrix, verifyCounters } from './consumer/config.mjs';
+import { loadConfig, verifyPins, verifyPlan, targetBuilder, nativeMatrix } from './consumer/config.mjs';
 import { git, run, readJson, writeJson, sourceEnvironment, seal, verify, hash } from './io.mjs';
 import { prepare, hook, exportBundle } from './consumer/source.mjs';
 import { github, loadHistory, reserve, begin, complete, perform, receipt } from './github.mjs';
 import { eas, publisher, readEnvironments, verifyBuildFloors, cloudBuild, verifyBuild, submit, update } from './eas.mjs';
 import { buildServer, commandBuild } from './build.mjs';
-import { connectAndDeploy } from './deploy.mjs';
+import { dispatch, admit } from './admission.mjs';
 import { deployGcp } from './gcp.mjs';
 import { verifyTerraformApproval, planTerraform, readTerraformPlan, applyTerraform } from './terraform.mjs';
 
@@ -19,9 +19,9 @@ export function output(key, value) {
   if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${text}\n`);
 }
 
-/** Require an immutable protected default-branch invocation; continuous delivery explicitly opts into push events. */
+/** Capture the immutable event SHA from a protected default-branch dispatch or an explicitly allowed Dev push. */
 export function hostedIdentity(config, env = process.env, events = ['workflow_dispatch']) {
-  assert(events.includes(env.GITHUB_EVENT_NAME) && env.GITHUB_REF === `refs/heads/${config.defaultBranch}`
+  assert(events.includes(env.GITHUB_EVENT_NAME) && env.GITHUB_REF_PROTECTED === 'true' && env.GITHUB_REF === `refs/heads/${config.defaultBranch}`
     && env.GITHUB_REPOSITORY === config.repository && /^[a-f0-9]{40}$/.test(env.GITHUB_SHA ?? '')
     && /^[a-f0-9]{40}$/.test(env.TOOLKIT_SHA ?? '') && /^\d+$/.test(env.GITHUB_RUN_ID ?? '') && /^[1-9]\d*$/.test(env.GITHUB_RUN_ATTEMPT ?? ''),
     'Publication requires an allowed protected default-branch event or its job retries.');
@@ -43,12 +43,11 @@ export function nativeArtifacts(plan, artifacts) {
   return targets;
 }
 
-/** Execute a fixed phase against a bound checkout; Terraform review artifacts and apply receipts remain separate from app baselines. */
-export async function worker(phase, root, state) {
-  const config = loadConfig(root), identity = hostedIdentity(config, process.env,
-    process.env.RELEASE_PROFILE === 'beta' && config.development?.channel && config.development?.promotionEnvironment
-      ? ['workflow_dispatch', 'push'] : ['workflow_dispatch']);
-  const client = github(config.repository), contextFile = path.join(state, 'context.json'), planFile = path.join(state, 'plan.json');
+/** Run one release phase against the dispatch identity and the source selected by trusted context. */
+export async function worker(phase, root, state, provider) {
+  const config = loadConfig(root), request = dispatch(hostedIdentity(config), process.env);
+  const identity = { ...request, source: request.betaRun && process.env.RELEASE_SOURCE || request.source };
+  const client = provider ?? github(config.repository), contextFile = path.join(state, 'context.json'), planFile = path.join(state, 'plan.json');
   const profile = process.env.RELEASE_PROFILE, targetId = process.env.RELEASE_TARGET;
   const artifacts = path.resolve('artifacts');
   const reused = process.env.RELEASE_REUSE === 'true';
@@ -56,14 +55,21 @@ export async function worker(phase, root, state) {
     verifyPins(root, identity.toolkit);
     assert(config.profiles[profile], 'Unknown profile.');
     const selected = config.profiles[profile];
-    await verifyTerraformApproval(client, selected.terraform);
-    if (!reused) writeJson(contextFile, { ...identity, history: await loadHistory(client), config });
+    await verifyTerraformApproval(client, config.terraform);
+    if (!reused) {
+      const history = await loadHistory(client);
+      writeJson(contextFile, { ...await admit(client, config, request, history, root), history, config });
+    }
     const saved = readJson(contextFile);
-    assert(Object.entries(identity).every(([key, value]) => saved[key] === value) && hash(saved.config) === hash(config), 'Restored context identity differs.');
-    for (const [key, value] of Object.entries({ mobile: !!config.mobile, approval: selected.approvalEnvironment,
+    assert(Object.entries(request).every(([k, v]) => k === 'source' && request.betaRun || saved[k] === v)
+      && hash(saved.config) === hash(config) && /^[a-f0-9]{40}$/.test(saved.source), 'Restored context identity differs.');
+    if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+      '## ' + profile + ' release by ' + saved.actor + '\n\n    Workflow: ' + saved.workflowSource + '\n    Application: ' + saved.source
+      + '\n    Beta run: ' + (saved.betaRun || '—') + '\n    Override: ' + (saved.overrideReason || '—').replace(/[\r\n]/g, ' ') + '\n');
+    for (const [key, value] of Object.entries({ source: saved.source, mobile: !!config.mobile, approval: selected.approvalEnvironment,
       signing: selected.signingEnvironment || selected.approvalEnvironment, submit_environment: selected.submitEnvironment || selected.approvalEnvironment,
-      terraform_version: selected.terraform?.version, terraform_plan_environment: selected.terraform?.planEnvironment, terraform_apply_environment: selected.terraform?.applyEnvironment,
-      deploy_environment: selected.deployEnvironment, deploy_provider: config.server?.deployment.provider ?? 'webhook', cloud: nativeMatrix(config).some(t => t.builder === 'eas') })) output(key, value);
+      terraform_version: config.terraform?.version, terraform_plan_environment: config.terraform?.planEnvironment, terraform_apply_environment: config.terraform?.applyEnvironment,
+      deploy_environment: config.deployEnvironment, cloud: nativeMatrix(config).some(t => t.builder === 'eas') })) output(key, value);
     return;
   }
   if (reused && !['prepare', 'terraform-plan'].includes(phase)) return;
@@ -77,21 +83,11 @@ export async function worker(phase, root, state) {
   }
   if (phase === 'prepare') {
     const plan = reused ? readJson(planFile) : prepare(root, config, readJson(contextFile), profile, process.env.RELEASE_REBUILD === 'true');
-    if (reused) verifyPlan(plan, config, identity);
+    verifyPlan(plan, config, identity);
     if (!plan.noop && !reused) {
-      if (config.mobile) {
-        const easConfig = readJson(path.join(root, config.mobile.directory, 'eas.json'));
-        const buildProfile = easConfig.build[config.profiles[profile].easProfile];
-        assert(buildProfile?.channel === config.profiles[profile].channel && buildProfile.environment === config.profiles[profile].environment,
-          'EAS build profile channel/environment differs from release configuration.');
-        assert(Object.entries(buildProfile.env ?? {}).every(([key, value]) => plan.environments[profile][key] === value),
-          'EAS profile env values must be declared in the same public source environment.');
-        verifyCounters(config, easConfig, buildProfile);
-        plan.submitProfiles = easConfig.submit ?? {};
-        if (plan.native && config.profiles[profile].submit) for (const target of config.mobile.targets) {
-          const destination = plan.submitProfiles[config.profiles[profile].submitProfiles?.[target.id] ?? target.submitProfile ?? config.profiles[profile].easProfile]?.[target.platform];
-          assert(destination && (target.platform === 'android' ? destination.track : destination.ascAppId), 'Configure each exact EAS submission destination before release.');
-        }
+      if (plan.native && config.profiles[profile].submit) for (const target of config.mobile.targets) {
+        const destination = config.destinations[config.profiles[profile].submitProfiles?.[target.id] ?? target.submitProfile ?? config.profiles[profile].easProfile]?.[target.platform];
+        assert(destination && (target.platform === 'android' ? destination.track : destination.ascAppId), 'Configure each exact EAS submission destination before release.');
       }
       git(root, ['update-ref', 'refs/heads/expo-release-build', plan.build]);
       git(root, ['bundle', 'create', path.resolve(state, 'build.bundle'), 'refs/heads/expo-release-build', `^${plan.source}`]);
@@ -104,7 +100,7 @@ export async function worker(phase, root, state) {
   }
   const plan = readJson(planFile);
   verifyPlan(plan, config, identity);
-  const selected = config.profiles[plan.profile], target = config.mobile?.targets.find(t => t.id === targetId);
+  const target = config.mobile?.targets.find(t => t.id === targetId);
   if (phase === 'terraform-plan' || phase === 'terraform-apply') {
     assert(plan.terraform && plan.operations.includes(`${plan.profile}/apply/terraform`), 'Terraform is not selected.');
     const directory = path.join(artifacts, 'terraform');
@@ -154,7 +150,7 @@ export async function worker(phase, root, state) {
       if (phase === 'native-record') await complete(client, plan, `build/${value.id}`, intents[value.id], result);
       else {
         await perform(client, plan, `submit/${value.id}`, () => submit(plan, value,
-          command ? { file: path.join(directory, 'native.aab') } : { buildId: result.id }, plan.submitProfiles));
+          command ? { file: path.join(directory, 'native.aab') } : { buildId: result.id }, config.destinations));
       }
     }
     return;
@@ -177,9 +173,7 @@ export async function worker(phase, root, state) {
         for (const alias of [`sha-${plan.source}`, 'latest']) run('skopeo', ['copy', '--all', '--authfile', auth, `docker://${image}@${digest}`, `docker://${image}:${alias}`]);
         result = { image, digest, version: plan.versions.server };
       } finally { fs.rmSync(path.dirname(auth), { recursive: true, force: true }); }
-    } else if (phase === 'server-deploy') result = config.server.deployment.provider === 'gcp'
-      ? await deployGcp(config.server.deployment, (await receipt(client, plan, 'publish/server'))?.result, plan)
-      : connectAndDeploy(config.server.deployment);
+    } else if (phase === 'server-deploy') result = await deployGcp(config.server.deployment, (await receipt(client, plan, 'publish/server'))?.result, plan);
     else result = update(plan, targetId, path.join(artifacts, `ota-${targetId}`));
     return result;
   });

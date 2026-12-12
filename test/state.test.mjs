@@ -1,10 +1,15 @@
-/** @file Immutable application/infrastructure retries, independent baselines and bounded GitHub reads without repeated writes. */
+/** @file Immutable application/infrastructure retries, independent baselines and bounded GitHub reads without repeated writes under the staged release contract. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { github, historyFrom, reserve, begin, complete, operationPayload, loadHistory, perform, receipt } from '../src/github.mjs';
 import { selectRelease } from '../src/engine.mjs';
 import { submit } from '../src/eas.mjs';
-import { plan, observation } from './helpers.mjs';
+import { admit, dispatch } from '../src/admission.mjs';
+import { prepare } from '../src/consumer/source.mjs';
+import { verifyPlan } from '../src/consumer/config.mjs';
+import { inputIdentity } from '../src/io.mjs';
+import { hostedIdentity } from '../src/worker.mjs';
+import { plan, observation, repository, config, history } from './helpers.mjs';
 
 /** Deterministic GitHub API stand-in which records ordering without networking. */
 function client({ deployments = [], states = {}, failAt } = {}) {
@@ -54,7 +59,7 @@ function setAttempt(t, value) {
 
 test('Terraform retries reuse confirmed apply receipts and isolate uncertain attempts without advancing server baselines', async t => {
   const value = plan(), fake = client(); let applied = 0;
-  value.config.profiles.production.terraform = { directory: 'deploy/gcp', version: '1.13.5' };
+  value.config.terraform = { directory: 'deploy/gcp', version: '1.13.5' };
   setAttempt(t, '1');
   await assert.rejects(perform(fake, value, 'apply/terraform', () => { applied++; throw new Error('uncertain'); }), /uncertain/);
   await assert.rejects(perform(fake, value, 'apply/terraform', () => assert.fail('duplicate')), /already attempted/);
@@ -65,7 +70,7 @@ test('Terraform retries reuse confirmed apply receipts and isolate uncertain att
   assert.equal(applied, 2);
   const baseline = historyFrom([], [{ payload: operationPayload(value, 'apply/terraform'), state: 'success' }]);
   assert.equal(baseline.baselines['production/deploy/server'], undefined);
-  const changed = structuredClone(value); changed.config.profiles.production.terraform.directory = 'other';
+  const changed = structuredClone(value); changed.config.terraform.directory = 'other';
   await assert.rejects(receipt(fake, changed, 'apply/terraform'), /identity differs/);
   setAttempt(t, '1');
   await perform(client({ deployments: fake.deployments }), { ...value, run: 'fresh' }, 'apply/terraform', () => result);
@@ -76,7 +81,7 @@ test('a native target named terraform keeps its application identity separate fr
   const native = operationPayload(value, 'build/terraform');
   assert.equal(native.input, value.observation.js.android);
   assert.equal(native.destination, value.config.mobile.targets[0].applicationId);
-  value.config.profiles.production.terraform = { directory: 'infra' };
+  value.config.terraform = { directory: 'infra' };
   const infrastructure = operationPayload(value, 'apply/terraform');
   assert.equal(infrastructure.input, value.source); assert.equal(infrastructure.version, value.versions.server);
   assert.equal(infrastructure.fingerprint, null); assert.notEqual(infrastructure.destination, native.destination);
@@ -439,4 +444,126 @@ test('evidence writes reuse identical bytes, reject conflicts and distinguish 40
     if (status === 404) assert.equal(await missing.api('GET', 'git/ref/missing', undefined, { optional: true }), null);
     else await assert.rejects(missing.api('GET', 'git/ref/missing', undefined, { optional: true }), new RegExp(String(status)));
   }
+});
+
+/** Supply only exact-source run queries and job results, backed by persistent reservations and receipts. */
+function runs(fake, request, beta = false) {
+  const workflow = '.github/workflows/' + (beta ? 'release' : 'development') + '.yml';
+  const run = { id: 42, repository: { full_name: request.repository }, path: workflow, head_branch: 'master',
+    head_sha: request.source, status: 'completed', conclusion: 'success', event: beta ? 'workflow_dispatch' : 'push',
+    referenced_workflows: [{ sha: request.toolkit, path: 'darkmachines-net/expo-release-template/' + workflow + '@' + request.toolkit }] };
+  const jobs = ['android', 'ios'].map(platform => ({ name: 'development / preview / Inspect ' + platform, conclusion: 'success' }));
+  const original = fake.api;
+  /** Restrict workflow lookup to the dispatch commit while preserving all evidence calls. */
+  fake.api = async (method, route, ...args) => {
+    if (route.startsWith('actions/workflows/')) {
+      assert.ok(route.endsWith('branch=master&head_sha=' + request.source));
+      return { workflow_runs: [run] };
+    }
+    if (route === 'actions/runs/42') return run;
+    if (route === 'actions/runs/42/jobs?per_page=100') return { jobs };
+    return original(method, route, ...args);
+  };
+  return { run, jobs };
+}
+
+test('queued beta and explicit retry stay pinned to A after master advances to B and C', async t => {
+  const repo = repository(t), cfg = config(), fake = client();
+  delete cfg.mobile; cfg.defaultBranch = 'master'; cfg.profiles.beta = { ...cfg.profiles.production };
+  repo.git(['branch', '-M', 'master']);
+  repo.save('server/app.js', 'A'); const a = repo.commit();
+  const env = { GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF_PROTECTED: 'true', GITHUB_REPOSITORY: cfg.repository,
+    GITHUB_REF: 'refs/heads/master', GITHUB_SHA: a, TOOLKIT_SHA: 'f'.repeat(40), GITHUB_RUN_ID: '123',
+    GITHUB_RUN_ATTEMPT: '1', GITHUB_ACTOR: 'operator', RELEASE_PROFILE: 'beta' };
+  const request = dispatch(hostedIdentity(cfg, env), env);
+  repo.save('server/app.js', 'B'); const b = repo.commit();
+  const { run, jobs } = runs(fake, request);
+  run.head_sha = b;
+  await assert.rejects(admit(fake, cfg, request, {}, repo.root), /Missing successful/);
+  run.head_sha = a; run.event = 'workflow_dispatch';
+  await assert.rejects(admit(fake, cfg, request, {}, repo.root), /Missing successful/);
+  run.event = 'push'; jobs[1].conclusion = 'skipped';
+  await assert.rejects(admit(fake, cfg, request, {}, repo.root), /ios/);
+  jobs[1].conclusion = 'success';
+  const admitted = await admit(fake, cfg, request, {}, repo.root);
+  repo.git(['checkout', '-q', '--detach', admitted.source]);
+  const value = prepare(repo.root, cfg, { ...admitted, history: {}, environments: { beta: {} } }, 'beta', false);
+  assert.equal(value.source, a); assert.equal(value.workflowSource, a); assert.equal(value.actor, 'operator');
+  assert.equal(value.observation.server, inputIdentity(repo.root, a, cfg.server.inputs));
+  assert.notEqual(value.observation.server, inputIdentity(repo.root, b, cfg.server.inputs));
+  assert.equal(repo.git(['rev-parse', value.build + '^']), a);
+  assert.equal(value.versions.server, '1.2.4');
+  await reserve(fake, value);
+  for (const key of value.operations) await perform(fake, value, key.slice(5), () => ({ delivered: value.source }));
+  repo.git(['checkout', '-q', 'master']); repo.save('server/app.js', 'C'); repo.commit();
+  env.GITHUB_RUN_ATTEMPT = '2';
+  const restored = fake.assets.get('plan.json');
+  verifyPlan(restored, cfg, dispatch(hostedIdentity(cfg, env), env));
+  for (const key of ['profile', 'source', 'workflowSource']) assert.throws(() => verifyPlan({ ...restored, [key]: b }, cfg, request));
+  await reserve(fake, restored);
+  assert.equal(fake.calls.filter(([method, route]) => method === 'POST' && route === 'git/tags').length, 2);
+  for (const key of value.operations) assert.deepEqual(await perform(fake, restored, key.slice(5), () => assert.fail('repeated')), { delivered: a });
+  assert.deepEqual(restored, value);
+});
+
+test('production override records a reason and still needs exact automatic development', async () => {
+  const cfg = config(), fake = client(), identity = { source: 'a'.repeat(40), toolkit: 'c'.repeat(40), repository: cfg.repository, run: '9' };
+  cfg.defaultBranch = 'master';
+  const env = { RELEASE_PROFILE: 'production', GITHUB_ACTOR: 'owner', RELEASE_OVERRIDE: ' outage ' };
+  for (const patch of [{ RELEASE_OVERRIDE: ' ' }, { RELEASE_BETA_RUN: '42' }, { RELEASE_PROFILE: 'beta' },
+    { RELEASE_PROFILE: 'public-stores' }, { RELEASE_OVERRIDE: '', RELEASE_BETA_RUN: '-1' }]) assert.throws(() => dispatch(identity, { ...env, ...patch }));
+  const request = dispatch(identity, env), { run } = runs(fake, request);
+  assert.equal((await admit(fake, cfg, request, {})).overrideReason, 'outage');
+  run.head_sha = 'b'.repeat(40); await assert.rejects(admit(fake, cfg, request, {}));
+});
+
+test('production takes one completed beta source with matching configuration and complete evidence', async t => {
+  const repo = repository(t), cfg = config(), fake = client();
+  cfg.defaultBranch = 'master'; cfg.terraform = { directory: 'infra' };
+  cfg.profiles.beta = { ...cfg.profiles.production, channel: 'beta', easProfile: 'beta' };
+  repo.save('infra/main.tf', 'before'); const a = repo.commit();
+  repo.save('infra/main.tf', 'after'); const b = repo.commit();
+  const obs = observation(); obs.fingerprints.beta = obs.fingerprints.production;
+  const beta = plan({ config: cfg, ...selectRelease(cfg, 'beta', obs), run: '42', source: a, workflowSource: a, overrideReason: '' });
+  const { run, jobs } = runs(fake, beta, true);
+  const request = dispatch({ source: b, toolkit: beta.toolkit, repository: cfg.repository, run: '99' },
+    { RELEASE_PROFILE: 'production', RELEASE_BETA_RUN: '42', GITHUB_ACTOR: 'owner' });
+  const live = { deployed: { input: obs.server, source: a } };
+  /** Resolve this selected beta using the current simulated provider history. */
+  const promote = () => admit(fake, cfg, request, live, repo.root);
+  await reserve(fake, beta);
+  await assert.rejects(promote(), /Missing confirmed/);
+  jobs.push({ name: 'release / terraform-plan', conclusion: 'success' }, { name: 'release / terraform-apply', conclusion: 'skipped' });
+  for (const operation of beta.operations.slice(1)) await perform(fake, beta, operation.slice(5), () => ({ id: operation }));
+  const selected = await promote();
+  assert.equal(selected.workflowSource, b); assert.equal(selected.source, a); assert.equal(selected.testedFamily, obs.family);
+  for (const patch of [{ status: 'in_progress' }, { conclusion: 'failure' }, { event: 'push' }, { head_branch: 'other' },
+    { path: 'other' }, { repository: { full_name: 'fork/app' } }, { referenced_workflows: [] }, { head_sha: b }]) {
+    const original = { ...run }; Object.assign(run, patch); await assert.rejects(promote()); Object.assign(run, original);
+  }
+  for (const patch of [{ profile: 'production' }, { toolkit: 'wrong' }, { operations: [] }, { workflowSource: b }, { config: {} }]) {
+    fake.assets.set('plan.json', { ...beta, ...patch }); await assert.rejects(promote());
+  }
+  fake.assets.set('plan.json', beta);
+  live.applied = { source: b }; await assert.rejects(promote(), /Terraform/); delete live.applied;
+  live.deployed.input = 'new-server'; await assert.rejects(promote(), /server/); live.deployed.input = obs.server;
+  fake.assets.delete('submit-ios.json'); await assert.rejects(promote(), /submit\/ios/);
+});
+
+test('a successful compatible build cannot hide a failed OTA and the latest deployed server crosses profiles', () => {
+  const cfg = config(), obs = observation(), previous = history();
+  obs.js.android = 'new-js';
+  const value = plan({ ...selectRelease(cfg, 'production', obs, previous, true) });
+  const states = historyFrom([], [
+    { state: 'failure', payload: operationPayload(value, 'ota/android') },
+    { state: 'success', payload: operationPayload(value, 'build/android') },
+    { state: 'success', payload: { ...operationPayload(value, 'deploy/server'), key: 'beta/deploy/server' } },
+    { state: 'failure', payload: { ...operationPayload(value, 'submit/ios'), version: '4.0.0' } },
+    { state: 'success', payload: { ...operationPayload(value, 'submit/ios'), version: '3.0.0' } }
+  ]);
+  Object.assign(previous.baselines, states.baselines);
+  previous.baselines['production/deploy/server'] = { input: 'old' };
+  const fresh = selectRelease(cfg, 'production', obs, { ...previous, deployed: states.deployed });
+  assert.equal(fresh.server, false); assert.equal(fresh.native, false); assert.deepEqual(fresh.ota, ['android']);
+  assert.deepEqual(states.versions.ios, ['3.0.0']);
 });

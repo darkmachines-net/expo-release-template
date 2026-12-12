@@ -1,4 +1,4 @@
-/** @file Mixed Android/iOS builds preserve paired signing, counters, profile destinations and independent completion. */
+/** @file Mixed Android/iOS builds preserve paired signing, counters, profile destinations and independent completion under the staged release contract. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -9,7 +9,7 @@ import { commandBuild } from '../src/build.mjs';
 import { verifyBuild, verifyBuildFloors, submit } from '../src/eas.mjs';
 import { writeJson, seal } from '../src/io.mjs';
 import { selectRelease } from '../src/engine.mjs';
-import { config, plan, temporary } from './helpers.mjs';
+import { writeFixture, config, plan, temporary } from './helpers.mjs';
 
 /** Model Calibrate's command-built phone/watch pair and cloud-built iOS sibling. */
 function mixed() {
@@ -19,7 +19,7 @@ function mixed() {
     ...['phone', 'wear'].map(id => ({ id, platform: 'android', applicationId: 'app.example.mobile' })),
     { id: 'ios', platform: 'ios', applicationId: 'app.example.ios', builder: 'eas', buildNumberFloor: 0 },
   ];
-  value.hooks = Object.fromEntries(['buildPrepare', 'build', 'verify'].map(name => [name, ['node', 'hook.mjs']]));
+  value.hook = ['node', 'hook.mjs'];
   delete value.mobile.platforms;
   return value;
 }
@@ -52,7 +52,7 @@ test('mixed builders use beta testing and production destinations from each prof
 
 test('the matrix groups command builds and preserves independent cloud builds', t => {
   const root = temporary(t), value = mixed();
-  writeJson(path.join(root, 'release.config.json'), value);
+  writeFixture(root, value);
   assert.deepEqual(nativeMatrix(loadConfig(root)), [
     { id: 'pair', platform: 'android', builder: 'command' }, { ...value.mobile.targets[2], builder: 'eas' },
   ]);
@@ -62,9 +62,9 @@ test('the matrix groups command builds and preserves independent cloud builds', 
     v => { v.mobile.targets[0].id = 'pair'; },
     v => { v.mobile.targets[2].buildNumberFloor = 20; },
     v => { delete v.mobile.pairCodeFloor; },
-    v => { delete v.hooks.verify; },
+    v => { delete v.hook; },
   ]) {
-    const invalid = mixed(); mutate(invalid); writeJson(path.join(root, 'release.config.json'), invalid);
+    const invalid = mixed(); mutate(invalid); writeFixture(root, invalid);
     assert.throws(() => loadConfig(root));
   }
 });
@@ -81,11 +81,11 @@ test('mixed builds require reserved local counters and leave remote counters unt
 
 test('the Android command hook seals only its pair, and incomplete pairs fail independently of iOS', t => {
   const root = temporary(t), artifacts = path.join(root, 'artifacts'), value = plan({ config: mixed(), pair: [19, 20] });
-  value.config.hooks.build = [process.execPath, 'build.mjs']; delete value.config.hooks.verify;
+  value.config.hook = [process.execPath, 'build.mjs'];
   fs.writeFileSync(path.join(root, 'build.mjs'), `import fs from 'node:fs';import path from 'node:path';
     const request=JSON.parse(fs.readFileSync(0,'utf8'));
     if(process.env.EXPO_TOKEN)throw new Error('cloud credential leaked');
-    for(const id of ['phone','wear']){const output=path.join(request.directory,id);fs.mkdirSync(output,{recursive:true});fs.writeFileSync(path.join(output,'native.aab'),'signed');}
+    if(request.action==='build')for(const id of ['phone','wear']){const output=path.join(request.directory,id);fs.mkdirSync(output,{recursive:true});fs.writeFileSync(path.join(output,'native.aab'),'signed');}
     process.stdout.write(JSON.stringify({targets:['phone','wear']}));`);
   commandBuild(root, value, artifacts, { ANDROID_KEYSTORE_BASE64: Buffer.from('key').toString('base64'),
     ANDROID_STORE_PASSWORD: 'password', ANDROID_KEY_ALIAS: 'alias', ANDROID_KEY_PASSWORD: 'password', EXPO_TOKEN: 'cloud-secret' });

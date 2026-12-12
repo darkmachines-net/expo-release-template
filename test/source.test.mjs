@@ -1,24 +1,23 @@
-/** @file Build commits, retry plan reuse, serverless configuration and unsafe preparation rejection. */
+/** @file Build commits, retry plan reuse, serverless configuration and unsafe preparation rejection under the staged release contract. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { prepare, hook, exportBundle } from '../src/consumer/source.mjs';
-import { configured, loadConfig } from '../src/consumer/config.mjs';
-import { selectRelease } from '../src/engine.mjs';
+import { loadConfig } from '../src/consumer/config.mjs';
 import { run, writeJson, sourceEnvironment, readJson } from '../src/io.mjs';
 import { fileURLToPath } from 'node:url';
-import { repository, config, observation, temporary, plan } from './helpers.mjs';
+import { writeFixture, repository, config, temporary, plan } from './helpers.mjs';
 
 /** Prepare a server-only source fixture so commit behavior needs no provider or Expo installation. */
 function source(t, unsafe = false) {
   const repo = repository(t), value = config(); delete value.mobile;
-  value.metadataFiles = ['version.json']; value.hooks = { prepare: [process.execPath, 'prepare.mjs'] };
+  value.metadataFiles = ['version.json']; value.hook = [process.execPath, 'prepare.mjs'];
   repo.save('server/main.js', 'source'); repo.save('version.json', '{"version":"1.2.3"}');
   repo.save('prepare.mjs', `/** @file Test-only metadata hook. */
 import fs from 'node:fs';
-const {plan}=JSON.parse(fs.readFileSync(0,'utf8'));
-fs.writeFileSync('${unsafe ? 'server/main.js' : 'version.json'}',JSON.stringify({version:plan.versions.server}));
+const {plan,action}=JSON.parse(fs.readFileSync(0,'utf8'));
+if(action==='prepare')fs.writeFileSync('${unsafe ? 'server/main.js' : 'version.json'}',JSON.stringify({version:plan.versions.server}));
 console.log('{}');
 `);
   const commit = repo.commit(); const branch = repo.git(['branch', '--show-current']); repo.git(['checkout', '--detach', '-q', commit]);
@@ -40,14 +39,14 @@ test('a retried preparation restores the exact build commit and versions without
   const root = temporary(t), state = temporary(t), value = plan();
   delete value.config.mobile.platforms;
   value.config.install = [['must-not-execute']];
-  value.config.hooks = { prepare: ['must-not-execute'] };
-  writeJson(path.join(root, 'release.config.json'), value.config);
+  value.config.hook = ['must-not-execute'];
+  writeFixture(root, value.config); value.config = loadConfig(root);
   writeJson(path.join(state, 'plan.json'), value);
   fs.writeFileSync(path.join(state, 'build.bundle'), 'original immutable bundle');
   const output = path.join(state, 'outputs');
-  const env = { ...sourceEnvironment(), GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main',
+  const env = { ...sourceEnvironment(), GITHUB_REF_PROTECTED: 'true', GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main',
     GITHUB_REPOSITORY: value.repository, GITHUB_SHA: value.source, TOOLKIT_SHA: value.toolkit, GITHUB_RUN_ID: value.run,
-    GITHUB_RUN_ATTEMPT: '2', RELEASE_PROFILE: value.profile, RELEASE_REUSE: 'true', RELEASE_REBUILD: 'true', GITHUB_OUTPUT: output };
+    GITHUB_RUN_ATTEMPT: '2', RELEASE_PROFILE: value.profile, RELEASE_OVERRIDE: 'fixture', RELEASE_REUSE: 'true', RELEASE_REBUILD: 'true', GITHUB_OUTPUT: output };
   for (const phase of ['install', 'prepare']) run(process.execPath, [fileURLToPath(new URL('../bin/worker.mjs', import.meta.url)), phase, root, state], { env });
   assert.deepEqual(readJson(path.join(state, 'plan.json')), value);
   assert.equal(fs.readFileSync(path.join(state, 'build.bundle'), 'utf8'), 'original immutable bundle');
@@ -76,18 +75,10 @@ test('application hook receives only JSON request data and public source environ
 import fs from 'node:fs';console.log(JSON.stringify({request:JSON.parse(fs.readFileSync(0,'utf8')),token:process.env.EXPO_TOKEN,public:process.env.PUBLIC_ORIGIN}));`);
   const previous = process.env.EXPO_TOKEN; process.env.EXPO_TOKEN='secret-sentinel';
   try {
-    const result=hook(root,{hooks:{inspect:[process.execPath,'hook.mjs']}},'inspect',{source:'commit'},{PUBLIC_ORIGIN:'test'});
+    const result=hook(root,{hook:[process.execPath,'hook.mjs']},'inspect',{source:'commit'},{PUBLIC_ORIGIN:'test'});
     assert.equal(result.request.action,'inspect'); assert.equal(result.request.source,'commit');
     assert.equal(result.token,undefined); assert.equal(result.public,'test');
   } finally { if(previous===undefined)delete process.env.EXPO_TOKEN;else process.env.EXPO_TOKEN=previous; }
-});
-
-test('minimal serverless Expo fixture selects only its enabled Android release path', () => {
-  const root = new URL('../examples/expo-only/',import.meta.url);
-  const value=configured(loadConfig(root.pathname.replace(/^\/([A-Z]:)/,'$1')));
-  const input=observation();input.fingerprints.beta={android:'a'.repeat(40)};
-  const result=selectRelease(value,'beta',input);
-  assert.equal(result.server,false);assert.equal(result.versions.mobile,'1.0.0');assert.deepEqual(result.operations,['beta/build/android']);
 });
 
 test('OTA inspection and export use the same explicit profile/platform with no publishing token', t => {

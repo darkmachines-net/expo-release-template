@@ -1,4 +1,4 @@
-/** @file Credential-free container builds and grouped Android builds; cloud targets use their own worker. */
+/** @file Build amd64 Cloud Run images or sign and seal the Android pair with the declared application hook. */
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -8,11 +8,11 @@ import { run, within, sourceEnvironment, seal } from './io.mjs';
 import { hook } from './consumer/source.mjs';
 import { targetBuilder } from './consumer/config.mjs';
 
-/** Build a multi-platform OCI archive without registry authentication, then smoke-test its amd64 image. */
+/** Build and smoke-test an amd64 OCI archive before any registry authentication. */
 export async function buildServer(root, plan, directory, execute = run) {
   fs.mkdirSync(directory, { recursive: true });
   const spec = plan.config.server, archive = path.resolve(directory, 'image.tar');
-  execute('docker', ['buildx', 'build', '--file', within(root, spec.dockerfile), '--platform', spec.platforms.join(','),
+  execute('docker', ['buildx', 'build', '--file', within(root, spec.dockerfile), '--platform', 'linux/amd64',
     '--provenance=false', '--label', `org.opencontainers.image.revision=${plan.build}`, '--label', `org.opencontainers.image.version=${plan.versions.server}`,
     '--output', `type=oci,dest=${archive}`, within(root, spec.context ?? '.')], { cwd: root, env: sourceEnvironment(), stdio: 'inherit' });
   await smoke(root, plan, archive, execute);
@@ -63,7 +63,7 @@ export async function smoke(root, plan, archive, execute = run, fetcher = fetch)
 }
 
 /**
- * Compile a prepared command build using only Android signing inputs, then seal each verified bundle.
+ * Compile a prepared build via the shared hook command using only Android signing inputs, then seal each verified bundle.
  * Decode ANDROID_KEYSTORE_BASE64 into a private temporary key, removed even on failure.
  * Only the build hook receives ANDROID_KEYSTORE, ANDROID_STORE_PASSWORD,
  * ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD; verification uses the source-only environment.
@@ -78,7 +78,7 @@ export function commandBuild(root, plan, directory, environment = process.env) {
   assert(environment.ANDROID_KEYSTORE_BASE64 && Object.values(signing).every(Boolean), 'Missing Android signing credentials.');
   fs.writeFileSync(keyFile, Buffer.from(environment.ANDROID_KEYSTORE_BASE64, 'base64'), { mode: 0o600 });
   try {
-    const command = plan.config.hooks.build;
+    const command = plan.config.hook;
     const env = { ...sourceEnvironment(plan.environments[plan.profile]), ...signing };
     const result = JSON.parse(run(command[0], command.slice(1), { cwd: root, env, input: JSON.stringify({ root, action: 'build', plan, directory: path.resolve(directory) }) }));
     const targets = plan.config.mobile.targets.filter(t => targetBuilder(plan.config, t) === 'command');

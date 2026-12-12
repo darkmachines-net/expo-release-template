@@ -1,4 +1,4 @@
-# Restore immutable current-run outputs on retries and install tools before admitting provider credentials.
+# Restore run-scoped outputs and install only runtime dependencies before credentials.
 name: Release setup
 description: Prepare a fixed release job with immutable source and current-run artifacts
 inputs:
@@ -14,7 +14,7 @@ runs:
       with: { node-version: '24' }
     - shell: bash
       run: |
-        npm ci --prefix .toolkit --ignore-scripts --no-audit --no-fund
+        npm ci --prefix .toolkit --ignore-scripts --omit=dev --no-audit --no-fund
         echo "TOOLKIT_SHA=$(git -C .toolkit rev-parse HEAD)" >> "$GITHUB_ENV"
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       with: { repository: '${{ github.repository }}', ref: '${{ inputs.source || github.sha }}', path: app, persist-credentials: false, fetch-depth: 0 }

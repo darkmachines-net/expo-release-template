@@ -1,9 +1,9 @@
-/** @file Check parallel builds, infrastructure gates, encrypted failure retention, credential boundaries and immutable retry reuse. */
+/** @file Check parallel builds, infrastructure gates, encrypted failure retention, credential boundaries and immutable retry reuse under the staged release contract. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import YAML from 'yaml';
-const workflow = YAML.parse(fs.readFileSync(new URL('../.github/workflows/delivery.yml', import.meta.url), 'utf8'));
+const workflow = YAML.parse(fs.readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8'));
 const setup = YAML.parse(fs.readFileSync(new URL('../.github/actions/setup/action.yml', import.meta.url), 'utf8'));
 const jobs = workflow.jobs;
 
@@ -23,7 +23,7 @@ function ready(name, results, outputs, cancelled = false) {
 
 test('the single reusable release workflow has fixed jobs and repository serialization', () => {
   assert.ok(workflow.on.workflow_call); assert.equal(workflow.concurrency['cancel-in-progress'], false);
-  assert.deepEqual(Object.keys(workflow.on.workflow_call.inputs), ['profile', 'rebuild']);
+  assert.deepEqual(Object.keys(workflow.on.workflow_call.inputs), ['profile', 'beta_run_id', 'override_reason', 'rebuild']);
   for (const name of ['prepare', 'reserve', 'server-build', 'server-publish', 'server-deploy', 'native-start', 'native-build', 'native-record', 'native-submit', 'ota-export', 'ota-publish']) assert.ok(jobs[name]);
   assert.ok(!JSON.stringify(workflow).includes('workflow_run'));
   for (const job of Object.values(jobs)) {

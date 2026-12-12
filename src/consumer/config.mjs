@@ -1,32 +1,38 @@
-/** @file Validate consumer configuration, pinned toolkit installations and trusted release plan identity. */
+/** @file Resolve trusted EAS profile settings, shared GCP configuration and immutable release identity. */
 import Ajv from 'ajv';
 import { readJson, within, sourceEnvironment, hash } from '../io.mjs';
 import { assert } from '../engine.mjs';
 const validate = new Ajv({ allErrors: true }).compile(readJson(new URL('../../schemas/release.config.schema.json', import.meta.url)));
 
-/** Load JSON and validate paths and isolated Terraform approval environments before any source or provider operation. */
+/** Validate the consumer contract and derive public profile settings directly from the checked-in EAS project. */
 export function loadConfig(root = process.cwd()) {
   const value = readJson(within(root, 'release.config.json'));
   assert(validate(value), `Invalid release.config.json: ${JSON.stringify(validate.errors)}`);
   assert(value.mobile || value.server, 'Configure at least one release path.');
   for (const file of [...value.metadataFiles, ...(value.mobile?.inputs ?? []), ...(value.server?.inputs ?? []), value.mobile?.directory, value.server?.dockerfile].filter(Boolean)) within(root, file);
-  for (const profile of Object.values(value.profiles)) {
-    assert(profile.approvalEnvironment, 'Publication needs a protected environment.');
-    sourceEnvironment(profile.publicEnvironment);
-    if (value.mobile) assert(profile.channel && profile.easProfile, 'Mobile profiles need channel and easProfile.');
-    if (value.server) assert(profile.deployEnvironment, 'Deployment needs a protected environment.');
-    if (profile.terraform) {
-      within(root, profile.terraform.directory);
-      const earlier = Object.values(value.profiles).flatMap(p => [p.approvalEnvironment, p.signingEnvironment, p.submitEnvironment, p.deployEnvironment, p.terraform?.planEnvironment]);
-      assert(![...earlier, value.development?.approvalEnvironment, value.development?.promotionEnvironment].includes(profile.terraform.applyEnvironment),
-        'Terraform apply needs a distinct reviewer environment after planning.');
-    }
+  const eas = value.mobile && readJson(within(root, value.mobile.directory + '/eas.json'));
+  if (value.server) assert(value.deployEnvironment, 'Deployment needs a protected environment.');
+  const specs = { ...value.profiles, ...(value.development && { development: value.development }) };
+  if (value.terraform) {
+    within(root, value.terraform.directory);
+    const environments = Object.values(specs).flatMap(p => [p.approvalEnvironment, p.signingEnvironment, p.submitEnvironment]);
+    assert(![...environments, value.deployEnvironment, value.terraform.planEnvironment].includes(value.terraform.applyEnvironment),
+      'Terraform apply needs a distinct reviewer environment after planning.');
   }
+  for (const [name, spec] of Object.entries(specs)) {
+    assert(spec.approvalEnvironment, 'Publication needs a protected environment.');
+    if (!eas) continue;
+    const build = eas.build?.[name];
+    assert(build?.environment && (name === 'development' || build.channel === name), 'Missing or mismatched EAS build profile.');
+    Object.assign(spec, { easProfile: name, environment: build.environment, publicEnvironment: build.env ?? {} });
+    sourceEnvironment(spec.publicEnvironment);
+    if (name !== 'development') { spec.channel = build.channel; verifyCounters(value, eas, build); }
+  }
+  if (eas) value.destinations = eas.submit ?? {};
   if (value.development) {
     assert(value.mobile && !value.profiles.development, 'Development previews are separate from release profiles.');
     assert(!value.development.channel || !Object.values(value.profiles).some(profile => profile.channel === value.development.channel),
       'Development channel must differ from release channels.');
-    sourceEnvironment(value.development.publicEnvironment);
     assert(value.development.publicEnvironment.EXPO_RELEASE_VARIANT === 'development', 'Development needs its explicit native variant.');
   }
   if (value.mobile) {
@@ -34,7 +40,7 @@ export function loadConfig(root = process.cwd()) {
       assert(value.mobile.targets.some(target => target.id === id), 'Submission override names an unknown native target.');
     assert(new Set(value.mobile.targets.map(t => t.id)).size === value.mobile.targets.length, 'Duplicate native target.');
     const commands = value.mobile.targets.filter(t => targetBuilder(value, t) === 'command');
-    assert(!commands.length || (value.hooks?.buildPrepare && value.hooks?.build && value.hooks?.verify), 'Command builds require preparation, build and verification hooks.');
+    assert(!commands.length || value.hook, 'Command builds require preparation, build and verification hooks.');
     assert(commands.every(t => t.platform === 'android'), 'Command builds support Android only.');
     assert(!commands.length || value.mobile.targets.every(t => t.id !== 'pair'), 'The pair matrix ID is reserved for command builds.');
     assert(value.mobile.pairCodeFloor === undefined || (commands.length === 2
@@ -83,8 +89,7 @@ export function verifyPins(root, sha) {
   assert(lock.packages?.['node_modules/@darkmachines-net/expo-release']?.resolved?.endsWith(`#${sha}`), 'Regenerate the consumer dependency lock normally.');
 }
 
-/** Verify that source-generated plans cannot redirect the trusted publisher to other destinations. */
+/** Verify both commit identities, selected profile, actor, dispatch inputs and trusted configuration before reuse. */
 export function verifyPlan(plan, config, identity) {
-  assert(plan.format === 3 && hash(plan.config) === hash(config) && plan.repository === identity.repository
-    && plan.source === identity.source && plan.toolkit === identity.toolkit && plan.run === identity.run, 'Plan producer or configured destination differs.');
+  assert(plan?.format === 3 && hash(plan.config) === hash(config) && Object.entries(identity).every(([key, v]) => plan[key] === v), 'Plan producer or configured destination differs.');
 }

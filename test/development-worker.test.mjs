@@ -1,21 +1,19 @@
-/** @file Exercise automatic Dev selection/export with a disposable Git source and credential-rejecting Expo SDK fixtures. */
+/** @file Exercise automatic Dev selection/export with a disposable Git source and credential-rejecting Expo SDK fixtures under the staged release contract. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { developmentPlan, developmentWorker } from '../src/development.mjs';
 import { writeJson, readJson } from '../src/io.mjs';
-import { config, repository, temporary } from './helpers.mjs';
+import { writeFixture, config, repository, temporary } from './helpers.mjs';
 
 test('automatic worker exports only changed mobile inputs and restores selection outputs on a job retry', async t => {
   const repo = repository(t), cfg = config(), toolkit = 'b'.repeat(40), runtime = 'c'.repeat(40);
   delete cfg.mobile.platforms;
   cfg.development = { easProfile: 'development', environment: 'preview', approvalEnvironment: 'internal', channel: 'development',
-    promotionEnvironment: 'beta', platforms: ['android', 'ios'], publicEnvironment: { EXPO_RELEASE_VARIANT: 'development' } };
-  repo.save('release.config.json', JSON.stringify(cfg));
+    platforms: ['android', 'ios'], publicEnvironment: { EXPO_RELEASE_VARIANT: 'development' } };
+  writeFixture(repo.root, cfg);
   repo.save('package.json', '{"private":true}');
-  repo.save('eas.json', JSON.stringify({ build: { development: { developmentClient: true, distribution: 'internal', autoIncrement: false,
-    environment: 'preview', env: cfg.development.publicEnvironment } } }));
   const expo = { owner: cfg.mobile.owner, slug: cfg.mobile.slug, android: { package: 'app.example.mobile.development' },
     runtimeVersion: { policy: 'fingerprint' }, extra: { eas: { projectId: cfg.mobile.projectId } } };
   repo.save('node_modules/expo/package.json', '{"name":"expo"}');
@@ -32,7 +30,7 @@ console.log(JSON.stringify({runtimeVersion:${JSON.stringify(runtime)}}));
 `);
   repo.save('app/main.js', 'first mobile source');
   const source = repo.commit(), cwd = process.cwd();
-  const env = { GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main', GITHUB_REPOSITORY: cfg.repository,
+  const env = { GITHUB_REF_PROTECTED: 'true', GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main', GITHUB_REPOSITORY: cfg.repository,
     GITHUB_SHA: source, TOOLKIT_SHA: toolkit, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', RELEASE_REUSE: 'false',
     EXPO_TOKEN: 'must-not-reach-source', GITHUB_TOKEN: 'must-not-reach-source', GITHUB_OUTPUT: '', GITHUB_STEP_SUMMARY: '' };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));

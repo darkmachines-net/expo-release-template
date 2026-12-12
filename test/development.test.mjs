@@ -1,4 +1,4 @@
-/** @file Verify protected channel updates, platform artifact isolation, toolkit and source pins, client pairing and credential isolation. */
+/** @file Verify protected channel updates, platform artifact isolation, toolkit and source pins, client pairing and credential isolation under the staged release contract. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -11,13 +11,13 @@ import { submit } from '../src/eas.mjs';
 import { hostedIdentity } from '../src/worker.mjs';
 import { loadConfig } from '../src/consumer/config.mjs';
 import { localPreviewPlan, preview, developmentServer } from '../src/preview.mjs';
-import { config, plan, temporary, repository } from './helpers.mjs';
+import { writeFixture, config, plan, temporary, repository } from './helpers.mjs';
 const { developmentConfig } = createRequire(import.meta.url)('../src/consumer/expo.cjs');
 
 /** Return an isolated development configuration sharing only its EAS project with store releases. */
 function fixture() {
   const value = config();
-  value.development = { easProfile: 'development', environment: 'preview', approvalEnvironment: 'preview',
+  value.development = { channel: 'development', easProfile: 'development', environment: 'preview', approvalEnvironment: 'preview',
     platforms: ['android', 'ios'], publicEnvironment: { EXPO_RELEASE_VARIANT: 'development' } };
   return value;
 }
@@ -25,7 +25,7 @@ function fixture() {
 test('native launch preserves development identity while forwarding local ports and public URLs', t => {
   const root = temporary(t), value = fixture();
   delete value.mobile.platforms;
-  writeJson(path.join(root, 'release.config.json'), value);
+  writeFixture(root, value);
   writeJson(path.join(root, 'package.json'), { name: 'fixture' });
   writeJson(path.join(root, 'node_modules/expo/package.json'), { name: 'expo' });
   const server = developmentServer(root, { port: 8123, host: '192.168.1.20', clear: true, web: true,
@@ -46,7 +46,7 @@ test('development plans target an explicit source and unique branch without rele
   const preview = developmentPlan(value, identity, { source: 'c'.repeat(40), operation: 'update', platform: 'android', attempt: '2' });
   assert.equal(preview.branch, 'preview-123-2'); assert.equal(preview.source, 'c'.repeat(40));
   assert.equal(preview.versions, undefined); assert.equal(preview.operations, undefined);
-  assert.equal(developmentProvider(value).profiles.development.channel, undefined);
+  assert.equal(developmentProvider(value).profiles.development.channel, 'development');
   assert.equal(value.profiles.development, undefined);
   for (const change of [{ source: 'main' }, { operation: 'submit' }, { platform: 'web' }, { attempt: '0' }])
     assert.throws(() => developmentPlan(value, identity, { operation: 'build', platform: 'android', attempt: '1', ...change }));
@@ -62,15 +62,15 @@ test('development channel updates only accept the workflow commit and a destinat
     assert.throws(() => developmentPlan(value, identity, { ...request, ...change }), /configured development destination/);
   assert.match(localPreviewPlan(value, { source: identity.source, platform: 'ios' }).branch, /^preview-/);
   const root = temporary(t); delete value.mobile.platforms;
-  writeJson(path.join(root, 'release.config.json'), value); assert.equal(loadConfig(root).development.channel, 'development');
+  writeFixture(root, value); assert.equal(loadConfig(root).development.channel, 'development');
   value.development.channel = value.profiles.production.channel;
-  writeJson(path.join(root, 'release.config.json'), value);
+  writeFixture(root, value);
   assert.throws(() => loadConfig(root), /differ from release channels/);
   assert.throws(() => developmentPlan(value, identity, { ...request, channel: value.development.channel }), /configured development destination/);
 });
 
 test('protected default-branch pushes require an explicit continuous-delivery opt-in', () => {
-  const value = fixture(), env = { GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main', GITHUB_REPOSITORY: value.repository,
+  const value = fixture(), env = { GITHUB_REF_PROTECTED: 'true', GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main', GITHUB_REPOSITORY: value.repository,
     GITHUB_SHA: 'a'.repeat(40), TOOLKIT_SHA: 'b'.repeat(40), GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1' };
   const events = ['workflow_dispatch', 'push'];
   assert.equal(hostedIdentity(value, env, events).source, env.GITHUB_SHA);
@@ -156,7 +156,7 @@ test('paired beta and production submissions select their own destination profil
 });
 
 test('preview workflow exports without credentials and has no release, deployment or submission path', () => {
-  const workflow = YAML.parse(fs.readFileSync(new URL('../.github/workflows/development.yml', import.meta.url), 'utf8'));
+  const workflow = YAML.parse(fs.readFileSync(new URL('../.github/workflows/platform.yml', import.meta.url), 'utf8'));
   assert.deepEqual(workflow.permissions, { contents: 'read' });
   assert.ok(!JSON.stringify(workflow.jobs.export).includes('secrets.'));
   assert.ok(!JSON.stringify(workflow.jobs.publish).includes('development.mjs install'));
@@ -177,7 +177,6 @@ test('preview workflow exports without credentials and has no release, deploymen
   assert.equal(client.if, "needs.export.outputs.build == 'true'");
   assert.equal(workflow.jobs.build.steps.at(-1).with.path, 'artifacts/development-build.json');
   assert.equal(workflow.concurrency.queue, 'max');
-  assert.equal(workflow.jobs.context.steps.find(step => step.id === 'context').env.PREVIEW_CHANNEL, '${{ inputs.channel }}');
   for (const job of Object.values(workflow.jobs)) for (const step of job.steps) {
     assert.ok(!/worker.mjs|eas submit|eas channel|git push/.test(step.run ?? ''));
     if (step.uses?.includes('download-artifact')) assert.equal(step.with['run-id'], undefined);
@@ -196,7 +195,7 @@ test('local previews admit uncommitted work without allowing a beta or productio
 
 test('local export failure or changed native inputs cannot publish and temporary bytes are removed', t => {
   const repo = repository(t), cfg = fixture(); delete cfg.mobile.platforms;
-  repo.save('release.config.json', JSON.stringify(cfg)); repo.commit(); repo.save('change.js', 'uncommitted');
+  writeFixture(repo.root, cfg); repo.commit(); repo.save('change.js', 'uncommitted');
   for (const mode of ['export-fails', 'native-changes', 'success']) {
     let reads = 0, published = 0, directory;
     const adapters = {
@@ -240,11 +239,11 @@ test('source branches resolve from origin without local or tag ambiguity; full S
 
 test('a retried context preserves its resolved commit when the source branch moves', async t => {
   const repo = repository(t), cfg = fixture(), toolkit = 'b'.repeat(40); delete cfg.mobile.platforms;
-  repo.save('release.config.json', JSON.stringify(cfg));
+  writeFixture(repo.root, cfg);
   repo.save('package.json', JSON.stringify({ devDependencies: { '@darkmachines-net/expo-release': 'git+https://github.com/darkmachines-net/expo-release-template.git#' + toolkit } }));
   repo.save('package-lock.json', JSON.stringify({ packages: { 'node_modules/@darkmachines-net/expo-release': { resolved: 'git+https://github.com/darkmachines-net/expo-release-template.git#' + toolkit } } }));
   const source = repo.commit(); repo.git(['update-ref', 'refs/remotes/origin/feature/audio', source]);
-  const state = temporary(t), env = { GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main',
+  const state = temporary(t), env = { GITHUB_REF_PROTECTED: 'true', GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main',
     GITHUB_REPOSITORY: cfg.repository, GITHUB_SHA: source, TOOLKIT_SHA: toolkit, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1',
     PREVIEW_SOURCE: 'feature/audio', PREVIEW_OPERATION: 'build', PREVIEW_PLATFORM: 'android', RELEASE_REUSE: 'false', GITHUB_OUTPUT: path.join(state, 'outputs') };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));

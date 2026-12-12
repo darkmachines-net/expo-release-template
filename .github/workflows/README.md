@@ -1,6 +1,6 @@
 # Release workflow operations
 
-[release.yml](release.yml) is the pinned consumer entry point. It optionally prepares Dev candidates and gates beta promotion before invoking the existing three paths in [delivery.yml](delivery.yml); [worker.mjs](../../src/worker.mjs) implements delivery phases. Consumers pass `profile` and optional `rebuild` from a default-branch manual dispatch or configured continuous-delivery push. The [root README](../../README.md) describes selection and versions; the [consumer module](../../src/consumer/README.md#continuous-delivery-to-beta) owns promotion configuration and usage.
+Pin the two caller files `.github/workflows/development.yml` and `.github/workflows/release.yml` to the same package SHA. The [operator contract](../../README.md#development-beta-and-production) describes the Release inputs. Grant Release `actions: read` to verify automatic Dev or beta jobs alongside the required publication permissions.
 
 ## Set up a consumer
 
@@ -8,12 +8,12 @@
 2. Protect the default branch, the configured publication/signing/submission/deployment environments and the `expo-release/v3/**` tag namespace. Preserve application IDs, upload/signing keys, EAS projects, channels and deployment destinations.
 3. Read existing metadata and provider high-water marks. Set `versionFloor` values at or above already used semantic versions so the next allocation is higher. Set Calibrate's `pairCodeFloor` at or above every used phone/watch code. For ordinary EAS builds, use `eas build:version:set` to initialize independent Android/iOS remote counters at or above the verified platform floors. Never reset a live counter downward.
 4. Configure existing credentials through official EAS tools. For EAS Submit, configure the exact Android track or numeric iOS `ascAppId` and assign existing remote submission credentials. Do not generate replacement signing keys. Configure the command builder's signing inputs using [commandBuild](../../src/build.mjs).
-5. Verify declared public EAS inputs and protected environment credentials. For server delivery, preserve the existing WireGuard webhook configuration; [deploymentInputs](../../src/deploy.mjs) documents the exact variable/secret names. Preview with `npm run release -- plan --profile PROFILE`; it is read-only.
-6. A human dispatches the first release from the protected default branch. Without current-format history, it creates a new mobile major, builds all enabled platforms and establishes fresh successful baselines. Old installed runtimes need a binary upgrade. Later OTA delivery reaches installations sharing the new major; a later major retires automatic delivery to the previous runtime.
+5. Verify public EAS inputs and [GCP identities](../../src/README.md). Restrict publishing environments to trusted branches without application reviewers. Keep required reviewers on the Terraform apply environment.
+6. Let the first push to the protected default branch prepare both platforms. Dispatch beta manually after testing. Only a successful beta under this contract can serve as a normal production source.
 
 ## Immutable evidence and job retries
 
-After approval and version reservation, selected server builds, native builds and OTA exports run concurrently. Native build intents and confirmed build evidence do not wait for the server, so a server failure does not discard a completed client build. Store submission and OTA publication still wait for successful deployment when the plan selects a server change; when no server change is selected, skipped server jobs do not block client delivery. OTA publication also requires any selected native build evidence, but does not wait for store submission. Workflow runs remain serialized through delivery.
+After dispatch and version reservation, selected server builds, native builds and OTA exports run concurrently. Native build intents and confirmed build evidence do not wait for the server, so a server failure does not discard a completed client build. Store submission and OTA publication still wait for successful deployment when the plan selects a server change; when no server change is selected, skipped server jobs do not block client delivery. OTA publication also requires any selected native build evidence, but does not wait for store submission. Workflow runs remain serialized through delivery.
 
 Configured [Terraform checks](../../src/README.md#terraform-before-delivery) run after reservation alongside builds. A changed plan waits for its separate infrastructure approval before apply; a no-change plan skips apply. Server deployment and client publication wait for this prerequisite independently of server selection. The linked provider contract owns environment, input, encrypted-plan and recovery setup.
 
@@ -33,4 +33,4 @@ A fresh dispatch remains available after failure without GitHub deployment clean
 
 ## Development build and preview workflow
 
-[development.yml](development.yml) supports manual previews and automatic conditional preparation invoked by Release. It never dispatches a release itself. Configure and use it as described in the [development preview contract](../../src/consumer/README.md#development-previews). Package, release-workflow and development-workflow pins must match; the shared pin updater handles all three. Artifacts and producer retries are isolated by platform. Development preparation queues independently of the serialized post-approval delivery, so a pending beta review does not block newer candidates.
+[Development](development.yml) fans out to [platform.yml](platform.yml) on pushes and honors one requested platform on manual previews. Platform artifacts, queues and retries are independent. It finishes without starting a release. See [development previews](../../src/consumer/README.md#development-previews).

@@ -1,4 +1,4 @@
-/** @file Independent application selection, unconditional infrastructure checks and compatibility across failed or successful builds. */
+/** @file Independent application selection, unconditional infrastructure checks and compatibility across failed or successful builds under the staged release contract. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { selectRelease, increment, nextPair, compareVersions, assertCompatible } from '../src/engine.mjs';
@@ -20,7 +20,7 @@ test('no-op does not reserve versions or publish', () => {
 });
 
 test('configured Terraform checks drift even with unchanged app inputs and failed or successful infrastructure history', () => {
-  const value = config(); value.profiles.production.terraform = { directory: 'deploy/gcp' };
+  const value = config(); value.terraform = { directory: 'deploy/gcp' };
   for (const state of [undefined, 'pending', 'failure', 'success']) {
     const previous = history(); previous.baselines['production/apply/terraform'] = { state, input: 'same' };
     const result = selectRelease(value, 'production', observation(), previous);
@@ -30,7 +30,7 @@ test('configured Terraform checks drift even with unchanged app inputs and faile
     assert.deepEqual(result.versions, { server: '1.2.4', mobile: '1.0.0' });
   }
   value.profiles.beta = { ...value.profiles.production, terraform: undefined };
-  assert.equal(selectRelease(value, 'beta', observation(), history()).terraform, false);
+  assert.equal(selectRelease(value, 'beta', observation(), history()).terraform, true);
 });
 
 test('server-only change increments its independent patch', () => {
