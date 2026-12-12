@@ -1,4 +1,4 @@
-/** @file Tests API-only and paired GCP rollout, readiness identity, and failure gates without cloud or provider access. */
+/** @file Test no-store headers, API-only and paired GCP rollout, readiness identity, and failure gates without cloud or provider access. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,7 +8,7 @@ import { plan } from './helpers.mjs';
 /** Provide provider-shaped readback and command tracing for a complete gated deployment. */
 function harness() {
   const release = plan(), digest = 'sha256:' + 'd'.repeat(64);
-  const spec = { provider: 'gcp', project: 'example-project', region: 'us-central1', api: 'example-api', worker: 'example-worker', migrationJob: 'example-migrate', hostingSite: 'example-project', registry: 'us-central1-docker.pkg.dev/example-project/application/server', origin: 'https://example.app' };
+  const spec = { provider: 'gcp', noStoreApi: true, project: 'example-project', region: 'us-central1', api: 'example-api', worker: 'example-worker', migrationJob: 'example-migrate', hostingSite: 'example-project', registry: 'us-central1-docker.pkg.dev/example-project/application/server', origin: 'https://example.app' };
   const published = { image: release.config.server.image, digest, version: release.versions.server }, image = spec.registry + '@' + digest, calls = [], activated = new Set();
   /** Emulate only bounded provider readback; no commands are executed. */
   const execute = (binary, args, options) => {
@@ -21,6 +21,7 @@ function harness() {
     if (args[1] === 'jobs' && args[2] === 'execute') return JSON.stringify({ metadata: { name: 'migration-execution' }, status: { conditions: [{ type: 'Completed', status: 'True' }] } });
     if (binary === 'firebase') {
       const config = JSON.parse(fs.readFileSync(args[args.indexOf('--config') + 1]));
+      assert.deepEqual(config.hosting.headers, [{ source: '/api/**', headers: [{ key: 'Cache-Control', value: 'no-store' }] }]);
       assert.deepEqual(config.hosting.rewrites, [{ source: '**', run: { serviceId: spec.api, region: spec.region, pinTag: true } }]);
     }
     return '{}';

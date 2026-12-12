@@ -1,4 +1,4 @@
-/** @file Exercise isolated Terraform, encrypted plans and confidential failure recovery, no-op detection and approval boundaries offline. */
+/** @file Exercise isolated Terraform, encrypted plans and confidential failure recovery, no-op detection and approval boundaries offline under the staged release contract. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -7,12 +7,12 @@ import { fileURLToPath } from 'node:url';
 import { planTerraform, applyTerraform, readTerraformPlan, readTerraformDiagnostic, verifyTerraformApproval } from '../src/terraform.mjs';
 import { loadConfig } from '../src/consumer/config.mjs';
 import { writeJson, seal, run } from '../src/io.mjs';
-import { temporary, plan } from './helpers.mjs';
+import { writeFixture, temporary, plan } from './helpers.mjs';
 
 /** Return an isolated Terraform root and a command double that only writes disposable plan bytes. */
 function fixture(t, code = 2) {
   const root = temporary(t), directory = path.join(root, 'artifacts'), value = plan();
-  value.config.profiles.production.terraform = { directory: 'infra', version: '1.13.5', planEnvironment: 'plan', applyEnvironment: 'apply' };
+  value.config.terraform = { directory: 'infra', version: '1.13.5', planEnvironment: 'plan', applyEnvironment: 'apply' };
   fs.mkdirSync(path.join(root, 'infra')); fs.writeFileSync(path.join(root, 'infra/.terraform.lock.hcl'), '# pinned');
   const env = { TERRAFORM_PLAN_KEY: Buffer.alloc(32, 7).toString('base64'), TERRAFORM_VARS_JSON: '{"password":"private-input"}',
     GOOGLE_APPLICATION_CREDENTIALS: '/adc.json', EXPO_TOKEN: 'publication-secret', GITHUB_TOKEN: 'github-secret',
@@ -68,14 +68,15 @@ test('empty diff skips apply and needs neither provider credentials nor new vari
 test('a retried workflow plan restores authenticated change outputs and review text without running Terraform', t => {
   const f = fixture(t, 0), state = path.join(f.root, 'state'), directory = path.join(f.root, 'artifacts/terraform');
   delete f.value.config.mobile.platforms; f.value.terraform = true; f.value.operations.push('production/apply/terraform');
+  writeFixture(f.root, f.value.config); f.value.config = loadConfig(f.root);
   planTerraform(f.root, f.value, directory, f.env, f.execute);
-  writeJson(path.join(f.root, 'release.config.json'), f.value.config); writeJson(path.join(state, 'plan.json'), f.value);
+  writeJson(path.join(state, 'plan.json'), f.value);
   const output = path.join(f.root, 'output'), summary = path.join(f.root, 'summary');
   run(process.execPath, [fileURLToPath(new URL('../bin/worker.mjs', import.meta.url)), 'terraform-plan', f.root, state], {
     cwd: f.root, env: { ...process.env, TERRAFORM_PLAN_KEY: f.env.TERRAFORM_PLAN_KEY, TERRAFORM_VARS_JSON: 'invalid',
-      GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', GITHUB_REPOSITORY: f.value.repository,
+      GITHUB_REF_PROTECTED: 'true', GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', GITHUB_REPOSITORY: f.value.repository,
       GITHUB_SHA: f.value.source, TOOLKIT_SHA: f.value.toolkit, GITHUB_RUN_ID: f.value.run, GITHUB_RUN_ATTEMPT: '2',
-      RELEASE_PROFILE: 'production', RELEASE_REUSE: 'true', GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary }
+      RELEASE_OVERRIDE: 'fixture', RELEASE_PROFILE: 'production', RELEASE_REUSE: 'true', GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary }
   });
   assert.match(fs.readFileSync(output, 'utf8'), /changes=false/);
   assert.match(fs.readFileSync(summary, 'utf8'), /no changes.*\n<pre># resource.field changes/);
@@ -157,10 +158,10 @@ test('missing locks, wrong Terraform versions and malformed secrets stop before 
 
 test('Terraform configuration requires its own reviewer boundary and a contained source directory', async t => {
   const f = fixture(t), value = structuredClone(f.value.config); delete value.mobile.platforms;
-  writeJson(path.join(f.root, 'release.config.json'), value); assert.ok(loadConfig(f.root));
+  writeFixture(f.root, value); assert.ok(loadConfig(f.root));
   for (const patch of [{ directory: '../escape' }, { applyEnvironment: 'production' }, { applyEnvironment: 'plan' }, { applyEnvironment: 'server' }]) {
-    const changed = structuredClone(value); Object.assign(changed.profiles.production.terraform, patch);
-    writeJson(path.join(f.root, 'release.config.json'), changed); assert.throws(() => loadConfig(f.root));
+    const changed = structuredClone(value); Object.assign(changed.terraform, patch);
+    writeFixture(f.root, changed); assert.throws(() => loadConfig(f.root));
   }
   /** Return a GitHub environment response with only the specified protection rules. */
   const client = protection_rules => ({

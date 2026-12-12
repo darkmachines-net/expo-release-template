@@ -1,4 +1,4 @@
-/** @file Immutable application and infrastructure evidence with bounded read retries and single-attempt provider writes. */
+/** @file Immutable evidence for both source identities, shared deployment history and per-channel delivery. */
 import { setTimeout as delay } from 'node:timers/promises';
 import { assert, compareVersions } from './engine.mjs';
 import { hash } from './io.mjs';
@@ -55,7 +55,7 @@ export function github(repository, { token = process.env.GITHUB_TOKEN, fetcher =
   };
 }
 
-/** Reduce current-format reservations and confirmed successes; other outcomes neither advance baselines nor block fresh runs. */
+/** Reduce newest-first confirmations. Keep a bounded diagnostic history across channels, independent of failed reservations. */
 export function historyFrom(records, deployments) {
   const history = { baselines: {} };
   const pairCodeFloor = Math.max(0, ...records.map(record => record.pairCodeFloor ?? 0));
@@ -70,7 +70,15 @@ export function historyFrom(records, deployments) {
   // GitHub returns newest deployments first; never substitute a workflow conclusion for target status.
   for (const { payload, state } of deployments) {
     assert(payload?.format === 3 && typeof payload.key === 'string', 'Legacy or malformed deployment record.');
-    if (state !== 'success' || history.baselines[payload.key]) continue;
+    if (state !== 'success') continue;
+    const [, kind, id] = payload.key.split('/');
+    if (kind === 'deploy' && id === 'server') history.deployed ??= payload;
+    if (kind === 'apply' && id === 'terraform') history.applied ??= payload;
+    if ((kind === 'deploy' || kind === 'submit') && payload.version) {
+      const versions = (history.versions ??= {})[id] ??= [];
+      if (versions.length < 16 && !versions.includes(payload.version)) versions.push(payload.version);
+    }
+    if (history.baselines[payload.key]) continue;
     history.baselines[payload.key] = payload;
     if (payload.bundleKey && !history.baselines[payload.bundleKey]) history.baselines[payload.bundleKey] = { ...payload, input: payload.bundleInput };
     const jsKey = payload.bundleKey?.replace('/bundle/', '/js/') ?? (payload.key.includes('/ota/') ? payload.key.replace('/ota/', '/js/') : null);
@@ -96,9 +104,9 @@ export async function loadHistory(client) {
   return historyFrom(records, deployments);
 }
 
-/** Finish a possibly interrupted reservation, accepting only identical existing tags and plan evidence. */
+/** Reserve the selected source and dispatch together, accepting only identical existing tags and evidence. */
 export async function reserve(client, plan) {
-  const record = { format: 3, source: plan.source, build: plan.build, run: plan.run, toolkit: plan.toolkit,
+  const record = { format: 3, source: plan.source, workflowSource: plan.workflowSource, build: plan.build, run: plan.run, toolkit: plan.toolkit,
     versions: plan.versions, family: plan.observation.family, pairCodeFloor: plan.pair?.[1] ?? 0 };
   const names = [`${prefix}run/${plan.run}`,
     ...(plan.bump ? [`${prefix}mobile/v${plan.versions.mobile}`] : []),
@@ -121,17 +129,17 @@ export async function reserve(client, plan) {
   return release.id;
 }
 
-/** Bind one operation to its source and destination; infrastructure receipts never advance application baselines. */
+/** Bind operations to both commits. Embedded bytes only establish JS delivery when no separate OTA is required. */
 export function operationPayload(plan, operation) {
   const [kind, id] = operation.split('/');
   const infrastructure = operation === 'apply/terraform', target = infrastructure ? undefined : plan.config.mobile?.targets.find(t => t.id === id);
   const platform = target?.platform ?? id;
-  return { format: 3, key: `${plan.profile}/${operation}`, source: plan.source, build: plan.build, run: plan.run,
+  return { format: 3, key: `${plan.profile}/${operation}`, source: plan.source, workflowSource: plan.workflowSource, build: plan.build, run: plan.run,
     toolkit: plan.toolkit, runtime: plan.runtime, version: target || kind === 'ota' ? plan.versions.mobile : plan.versions.server,
     input: infrastructure ? plan.source : id === 'server' ? plan.observation.server : plan.observation.js[platform],
     fingerprint: plan.observation.fingerprints[plan.profile]?.[platform] ?? null,
-    ...(kind === 'build' ? { bundleKey: `${plan.profile}/bundle/${platform}`, bundleInput: plan.observation.js[platform] } : {}),
-    destination: infrastructure ? hash(plan.config.profiles[plan.profile].terraform) : id === 'server' ? plan.config.server.image : target?.applicationId ?? plan.config.profiles[plan.profile].channel };
+    ...(kind === 'build' && !plan.ota.includes(platform) ? { bundleKey: `${plan.profile}/bundle/${platform}`, bundleInput: plan.observation.js[platform] } : {}),
+    destination: infrastructure ? hash(plan.config.terraform) : id === 'server' ? plan.config.server.image : target?.applicationId ?? plan.config.profiles[plan.profile].channel };
 }
 
 /** Record intent once per workflow attempt; only a later explicit job retry may repeat unconfirmed work. */

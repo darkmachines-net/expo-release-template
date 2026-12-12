@@ -1,17 +1,16 @@
-/** @file Verify conditional Dev preparation, independent successful baselines, retry isolation and the beta promotion barrier. */
+/** @file Verify conditional Dev preparation, independent successful baselines, retry isolation and automatic push fan-out. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import YAML from 'yaml';
 import { developmentScope, developmentHistory, selectDevelopment, performDevelopment } from '../src/development-history.mjs';
-import { verifyPromotionEnvironments } from '../src/continuous.mjs';
 import { verifyDevelopmentSelection } from '../src/development.mjs';
 import { config } from './helpers.mjs';
 
 /** Return a source-bound automatic development candidate. */
 function candidate() {
   const value = config();
-  value.development = { channel: 'development', promotionEnvironment: 'beta', easProfile: 'development', environment: 'preview' };
+  value.development = { channel: 'development', easProfile: 'development', environment: 'preview' };
   return { config: value, platform: 'android', source: 'a'.repeat(40), toolkit: 'b'.repeat(40), run: '1', runtime: 'native-A', bundle: 'bundle-A' };
 }
 
@@ -81,30 +80,10 @@ test('job retries reuse confirmed operations and only repeat an unconfirmed oper
   assert.notEqual(developmentScope(plan), developmentScope({ ...plan, platform: 'ios' }));
 });
 
-test('promotion requires actual reviewers while development runs without reviewer approval', () => {
-  const gated = { protection_rules: [{ type: 'required_reviewers', reviewers: [{ type: 'User', reviewer: { id: 1 } }] }] };
-  verifyPromotionEnvironments(gated, { protection_rules: [] });
-  for (const invalid of [undefined, {}, { protection_rules: [] }, { protection_rules: [{ type: 'required_reviewers', reviewers: [] }] }])
-    assert.throws(() => verifyPromotionEnvironments(invalid, {}), /required reviewers/);
-  assert.throws(() => verifyPromotionEnvironments(gated, gated), /reviewer-free/);
-});
-
-test('development succeeds before the approval gate and no beta/server job can bypass approval or a failed platform', () => {
-  const workflow = YAML.parse(fs.readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8'));
-  const jobs = workflow.jobs;
-  assert.equal(workflow.concurrency, undefined, 'Waiting for beta must not block newer Dev candidates.');
-  assert.equal(jobs.development.with.operation, 'auto');
-  assert.equal(jobs.development.strategy['fail-fast'], false);
-  assert.deepEqual(jobs['approve-beta'].needs, ['context', 'development']);
-  assert.equal(jobs['approve-beta'].environment.name, '${{ needs.context.outputs.approval }}');
-  assert.equal(jobs.delivery.uses, './.github/workflows/delivery.yml');
-  const allowed = new Function('needs', 'cancelled', `return (${jobs.delivery.if.replaceAll('needs.approve-beta', 'needs.approval')});`);
-  for (const continuous of [true, false]) for (const context of ['success', 'failure']) for (const development of ['success', 'failure', 'cancelled', 'skipped'])
-    for (const approval of ['success', 'failure', 'cancelled', 'skipped']) for (const cancelled of [false, true]) {
-      assert.equal(allowed({ context: { result: context, outputs: { continuous: String(continuous) } }, development: { result: development }, approval: { result: approval } }, () => cancelled),
-        !cancelled && context === 'success' && (continuous ? development === 'success' && approval === 'success' : development === 'skipped' && approval === 'skipped'));
-    }
-  const delivery = YAML.parse(fs.readFileSync(new URL('../.github/workflows/delivery.yml', import.meta.url), 'utf8'));
-  assert.deepEqual(delivery.concurrency, { group: 'expo-release', 'cancel-in-progress': false, queue: 'max' });
-  assert.ok(delivery.jobs.context.steps.some(step => step.run?.includes('worker.mjs context')), 'Read current successful release baselines only after approval.');
+test('automatic Dev fans out without a promotion dependency', () => {
+  const workflow = YAML.parse(fs.readFileSync(new URL('../.github/workflows/development.yml', import.meta.url), 'utf8'));
+  assert.deepEqual(Object.keys(workflow.jobs), ['preview']);
+  assert.match(workflow.jobs.preview.strategy.matrix.platform, /push.*android.*ios/);
+  assert.equal(workflow.jobs.preview.strategy['fail-fast'], false);
+  assert.match(workflow.jobs.preview.with.operation, /push.*auto/);
 });

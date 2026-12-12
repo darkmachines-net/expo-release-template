@@ -1,4 +1,4 @@
-/** @file Portable process, JSON, Git-input and artifact primitives shared by fixed workflow steps. */
+/** @file Portable processes, shared production input boundaries and dispatch-bound artifact identities. */
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -67,12 +67,18 @@ export function trackedIdentity(root, ref, { include = () => true, content = () 
     ? normalize(file, git(root, ['show', `${ref}:${file}`])) : info.split(' ').at(-1)]));
 }
 
-/** Match configured directory/file prefixes, excluding only documented non-production files. */
+/** Match production paths for default selection and consumer-specific normalizers. */
+export function productionInput(file, inputs, platform) {
+  return inputs.some(p => p === '.' || file === p || file.startsWith(p + '/'))
+    && !/(^|\/)(node_modules|docs|__tests__|__mocks__|test|tests|fixtures|e2e|androidTest)(\/|$)|\.(test|spec)\.|\.md$/i.test(file)
+    && (!platform || !/\.(android|ios|web)\.[^.]+$/.test(file) || file.includes('.' + platform + '.'));
+}
+
+/** Hash configured production inputs while ignoring tests and documentation. */
 export function inputIdentity(root, ref, inputs) {
   return trackedIdentity(root, ref, {
     /** Include configured production paths while omitting documentation, tests and installed dependencies. */
-    include: file => inputs.some(p => p === '.' || file === p || file.startsWith(`${p}/`))
-      && !/(^|\/)(node_modules|docs|__tests__|__mocks__|test|tests)(\/|$)|\.(test|spec)\.|\.md$/.test(file)
+    include: file => productionInput(file, inputs)
   });
 }
 
@@ -92,17 +98,17 @@ export function inventory(directory) {
   return files;
 }
 
-/** Bind exact artifact bytes to the producing run and immutable plan. */
+/** Bind exact artifact bytes to the producing run, workflow commit, application source and immutable plan. */
 export function seal(directory, plan, target) {
-  const receipt = { format: 3, run: plan.run, source: plan.source, toolkit: plan.toolkit, plan: hash(plan), target, files: inventory(directory) };
+  const receipt = { format: 3, run: plan.run, source: plan.source, workflowSource: plan.workflowSource, toolkit: plan.toolkit, plan: hash(plan), target, files: inventory(directory) };
   assert(Object.keys(receipt.files).length > 0, 'Cannot publish an empty artifact.');
   writeJson(`${directory}.json`, receipt);
   return receipt;
 }
 
-/** Accept only the current trusted run's exact files, never a local or previous-run receipt. */
+/** Require exact files from the trusted run and both recorded source identities. */
 export function verify(directory, plan, target, receipt = readJson(`${directory}.json`)) {
-  assert(receipt.format === 3 && receipt.run === plan.run && receipt.source === plan.source && receipt.toolkit === plan.toolkit
+  assert(receipt.format === 3 && receipt.run === plan.run && receipt.workflowSource === plan.workflowSource && receipt.source === plan.source && receipt.toolkit === plan.toolkit
     && receipt.plan === hash(plan) && receipt.target === target && hash(receipt.files) === hash(inventory(directory)), 'Artifact identity or digest mismatch.');
   return receipt;
 }

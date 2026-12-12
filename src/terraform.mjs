@@ -1,4 +1,4 @@
-/** @file Plan and apply Terraform with isolated credentials, authenticated encrypted plans and failure diagnostics, and locked state. */
+/** @file Review and apply one shared infrastructure configuration with encrypted plans and diagnostics. */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,9 +39,9 @@ export function readTerraformDiagnostic(file, plan, env = process.env) {
   return JSON.parse(crypt(fs.readFileSync(file), { plan, diagnostic: true }, env.TERRAFORM_PLAN_KEY, true));
 }
 
-/** Run private Terraform stages with Google ADC only; encrypt failures beside the artifact directory without changing saved plans. */
+/** Run shared private Terraform stages with Google ADC only; encrypt failures beside the artifact directory without changing saved plans. */
 function session(root, plan, directory, env, execute, operation) {
-  const spec = plan.config.profiles[plan.profile].terraform, cwd = within(root, spec.directory);
+  const spec = plan.config.terraform, cwd = within(root, spec.directory);
   assert(fs.existsSync(path.join(cwd, '.terraform.lock.hcl')), 'Commit the Terraform provider lockfile before release.');
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'release-terraform-'));
   const config = path.join(temporary, 'terraform.rc'); fs.writeFileSync(config, '');

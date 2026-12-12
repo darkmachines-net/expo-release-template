@@ -1,4 +1,4 @@
-/** @file Source-only inspection and stamping; repository code never receives publication credentials. */
+/** @file Inspect selected application inputs and prepare provenance-bound commits without publication credentials. */
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -6,19 +6,9 @@ import { hash, inputIdentity, run, git, readJson, writeJson, within, sourceEnvir
 import { assert, selectRelease } from '../engine.mjs';
 import { configured } from './config.mjs';
 
-/**
- * Invoke a declared argv hook with a JSON request and a credential-free environment.
- * Send one object on stdin and parse one stdout object (empty output means {});
- * hooks must send diagnostic/tool output to stderr. Missing hooks return {}.
- * @param {string} root Consumer checkout and hook working directory.
- * @param {object} config Validated release configuration containing optional hook argv arrays.
- * @param {string} action Hook name; see this module's README for each request contract.
- * @param {object} request Action-specific fields added to the common root/action envelope.
- * @param {object} [extraEnvironment] Declared public inputs, filtered through sourceEnvironment.
- * @returns {object} The hook's parsed response; hooks never publish or persist release state.
- */
+/** Run the consumer hook with one JSON request on stdin and a filtered public environment. Parse its sole JSON response or return {}. */
 export function hook(root, config, action, request, extraEnvironment = {}) {
-  const command = config.hooks?.[action];
+  const command = config.hook;
   if (!command) return {};
   const result = run(command[0], command.slice(1), { cwd: root, env: sourceEnvironment(extraEnvironment),
     input: JSON.stringify({ root, action, ...request }) });
@@ -66,22 +56,23 @@ export function inspect(root, rawConfig, ref = git(root, ['rev-parse', 'HEAD']),
   return observation;
 }
 
-/** Prepare an immutable versioned build commit without writing to the default branch. */
+/** Stamp the selected source using admitted dispatch identity and confirmed versions. Reject changes to the tested family. */
 export function prepare(root, config, context, profile, rebuild) {
   assert(git(root, ['rev-parse', 'HEAD']) === context.source && !git(root, ['branch', '--show-current'])
     && !git(root, ['status', '--porcelain', '--untracked-files=no']), 'Prepare requires a clean detached checkout of the selected source.');
   const observation = inspect(root, config, context.source, context.environments);
-  const plan = { ...selectRelease(configured(config), profile, observation, context.history, rebuild),
-    config, environments: context.environments, repository: config.repository, source: context.source, toolkit: context.toolkit, run: context.run };
+  assert(!context.testedFamily || observation.family === context.testedFamily, 'Native inputs differ from the selected beta.');
+  const { history, ...admission } = context;
+  const plan = { ...admission, priorApply: history.applied?.source ?? null, ...selectRelease(configured(config), profile, observation, history, rebuild), config };
   if (plan.noop) return plan;
-  hook(root, config, 'prepare', { plan });
+  hook(root, config, 'prepare', { plan, versions: history.versions ?? {} });
   if (config.mobile) {
     const current = inspect(root, config, context.source, context.environments);
     assert(current.family === observation.family, 'Version stamping changed native compatibility.');
     if (plan.bump) assert(Object.values(current.metadata[profile]).every(info => info.version === plan.versions.mobile && info.runtime === plan.runtime),
       'Preparation must stamp the allocated version and major-only runtime.');
   }
-  hook(root, config, 'validate', { plan }, plan.environments[profile]);
+  hook(root, config, 'validate', { plan, versions: history.versions ?? {} }, plan.environments[profile]);
   const changed = git(root, ['diff', '--name-only']).split(/\r?\n/).filter(Boolean);
   assert(changed.every(file => config.metadataFiles.includes(file)), 'Preparation changed files outside declared metadata.');
   if (changed.length) git(root, ['add', '--', ...changed]);

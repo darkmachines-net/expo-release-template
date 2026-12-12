@@ -4,11 +4,11 @@ This module owns the boundary between application code and the shared release wo
 
 ## Configuration
 
-`release.config.json` is authoritative and validated against the [package schema](../../schemas/release.config.schema.json). It declares repository/default branch, profiles, source input prefixes, application identity, version floors, metadata files, install commands and optional hooks. It does not define an execution graph. Each mobile profile names an EAS environment/channel/build profile; workflow environments govern approvals, signing, submission and deployment.
+[release.config.json](../../schemas/release.config.schema.json) declares the repository, default branch, deployment environments, inputs, targets, version floors, metadata files, install commands and optional `hook` argv. EAS `build.beta` and `build.production` supply the matching channel, environment and public variables. The `submit` entries own store destinations.
 
-Profiles can also configure [Terraform planning and approved apply](../README.md#terraform-before-delivery) before server or client delivery, including when only infrastructure has changed.
+Configure `deployEnvironment` and [Terraform](../README.md#terraform-before-delivery) once at the top level. `approvalEnvironment` scopes credentials and deployment branches. Dispatch authorizes both release profiles. Require reviewers only for Terraform apply.
 
-Public source values come from `profiles.*.publicEnvironment` and declared `mobile.publicVariables` read from EAS. [readEnvironments](../eas.mjs) rejects undeclared values, hidden secrets and file variables because native compatibility must be inspectable before a build. Committed public values must agree with EAS.
+Public source values come from `eas.json` build profile `env` and declared `mobile.publicVariables` read from EAS. [readEnvironments](../eas.mjs) rejects undeclared values, hidden secrets and file variables because native compatibility must be inspectable before a build. Committed public values must agree with EAS.
 
 ## Hooks
 
@@ -24,17 +24,15 @@ For this combination, `pairCodeFloor` must cover all previously consumed Android
 and iOS codes. Use EAS `appVersionSource: "local"` and `autoIncrement: false` on each
 build profile. The prepare hook must stamp iOS `buildNumber` with `plan.pair[0]`;
 the cloud build identity check requires that exact reservation. Ordinary EAS apps
-continue to use remote counters and automatic increments. Profile environment names
-select GitHub environments; configure reviewer-free internal environments and keep
-production approvals separate.
+continue to use remote counters and automatic increments.
 
-Hooks are argv arrays executed in the consumer checkout. Each receives one JSON object on stdin containing `root`, `action` and the fields below, and returns one JSON object on stdout. Send diagnostic and child-process logs to stderr. An absent optional hook returns `{}`. Hooks never publish or write release lifecycle state.
+The shared `hook` command runs in the consumer checkout for every supported action. It receives one JSON object on stdin containing `root`, `action` and the fields below, and returns one JSON object on stdout. Send diagnostic and child-process logs to stderr. An absent optional hook returns `{}`. Hooks never publish or write release lifecycle state.
 
 | Hook | Request and result |
 | --- | --- |
 | `inspect` | Receives `source` and `config`; optionally returns `server`, `js` keyed by platform, and `extraNative` identities. |
-| `prepare` | Receives `plan`; stamps allocated versions in declared `metadataFiles` only. |
-| `validate` | Receives `plan`; runs application source checks. |
+| `prepare` | Receives `plan` and `versions` (bounded confirmed server deployments and submissions by target); stamps allocated versions in declared `metadataFiles` only. |
+| `validate` | Receives `plan` and the same `versions`; runs application source checks. |
 | `buildPrepare` | Required for the command builder; receives `plan` and generates native source without signing or publication secrets. |
 | `build` | Required for the command builder; receives `plan` and an absolute artifact `directory`, writes per-target artifacts, and returns `{ "targets": ["target-id"] }`. See [commandBuild](../build.mjs) for filenames and the signing environment. |
 | `verify` | Required for the command builder; receives `plan`, `target`, and `directory` for native artifacts, or `baseUrl` for the isolated server smoke container. Checks application artifacts. |
@@ -49,7 +47,7 @@ Use Expo's fingerprint configuration to exclude only allocated metadata. Retain 
 
 ## Development previews
 
-Add a top-level `development` configuration with `easProfile: "development"`, an EAS environment, an existing `approvalEnvironment`, supported phone `platforms`, and declared `publicEnvironment` values including `EXPO_RELEASE_VARIANT: "development"`. It is separate from release profiles and has no store submission destination. The existing public EAS input rules apply. An optional `channel` and `promotionEnvironment` enable [continuous delivery](#continuous-delivery-to-beta); the native build profile itself remains channel-free.
+Set `development.channel` to `development`, set `development.platforms` to Android and iOS (`android`, `ios`) and name a reviewer-free `development.approvalEnvironment` restricted to master. The `development` EAS profile supplies the environment and `env.EXPO_RELEASE_VARIANT` set to `development`.
 
 Install the Expo-SDK-compatible `expo-dev-client` and keep `expo-updates`. Wrap the final Expo config with `developmentConfig(config)` from `@darkmachines-net/expo-release/expo`. It leaves release builds intact and gives the development app its own name, scheme, application ID and fingerprint runtime. It removes store deep-link ownership and the update-channel header. Development previews require the corresponding development native inputs; they do not validate the release-mode OTA startup lifecycle. Do the final candidate validation in beta.
 
@@ -83,7 +81,7 @@ Open the project through its Expo development link so the client supplies its ma
 
 Web, Expo Go and release binaries use normal Expo registration. Release OTA protection remains in native `expo-updates` runtime selection and the toolkit's fingerprint/major-runtime checks before publication; the gate is not a replacement for those checks. Regression tests prove that adding a native dependency suppresses OTA to old baselines, including after a failed build, and that identical runtime strings cannot override differing native fingerprints.
 
-Pin an optional manual consumer `.github/workflows/development.yml` caller to the same toolkit SHA as the package and release workflow. The shared workflow accepts `build` or `update`, platform, and an optional source branch name or full commit SHA in the same repository; dispatch the workflow from the default branch. For example, select the app's default branch under Use workflow from and enter codex/android-tile-audio as Source. Push the source branch first. The context job resolves it to a commit once, so builds, exports and job retries retain that source even if the branch advances. A blank Source uses the dispatch commit.
+Pin the consumer `.github/workflows/development.yml` caller to the same toolkit SHA as the package and release workflow. The shared workflow accepts `build` or `update`, platform, and an optional source branch name or full commit SHA in the same repository; dispatch the workflow from the default branch. For example, select the app's default branch under Use workflow from and enter codex/android-tile-audio as Source. Push the source branch first. The context job resolves it to a commit once, so builds, exports and job retries retain that source even if the branch advances. A blank Source uses the dispatch commit.
 
 `build` exports a hosted preview, builds the client from the same source and public environment, and publishes the preview only after the finished client's identity and runtime match the export. A successful run provides both an install link and a compatible preview link. Install the client, then scan the preview's development-build QR code or refresh the client's Updates tab and select the branch named in the summary. Metro is not required. An export, build or runtime-verification failure prevents publication; a publish failure leaves the client available but the workflow incomplete. Retry failed jobs to reuse the completed export and client. `update` exports and publishes for an existing compatible client without building another one. Older previews with different native fingerprints cannot be opened by a newly built client; publish from that client's source or make a paired build.
 
@@ -91,14 +89,10 @@ Source install/export run without provider credentials. EAS Build's authenticate
 
 Release profiles should be named `beta` and `production` with matching channels. Beta uses TestFlight/Play testing, while production uses its public OTA channel and an explicitly configured store destination. An EAS iOS submission uploads to App Store Connect/TestFlight; public App Store review and release remain separate. Android draft submissions likewise require store completion. Approval environment names are independent and can reuse existing protected environments. For paired targets, `profiles.*.submitProfiles` maps target IDs to EAS submit profiles, overriding the target's default so beta cannot accidentally use a production track.
 
-### Continuous delivery to beta
+### Automatic development
 
-Set `development.channel` to a destination distinct from all release channels and `development.promotionEnvironment` to a GitHub environment requiring reviewers. Keep `development.approvalEnvironment` reviewer-free so preparation is automatic. Restrict the promotion environment to the protected default branch. Add a `push` trigger for that branch to the consumer Release caller, passing `profile: beta` and `rebuild: false` for pushes. Manual beta invocations follow the same preparation and approval path; other profiles retain manual delivery. Package and both consumer workflow pins must stay identical.
-
-The shared Release workflow invokes Development with `operation: auto` for each configured phone platform. Native fingerprint changes select a client check; mobile input or public-environment changes select a development OTA. Before submitting a build, the client check searches EAS for the full fingerprint/runtime and matching project, application identity, platform, development profile and internal distribution. It reuses a finished, unexpired client across commits or waits for a matching build already in progress. Only a missing compatible client starts a new build; failed or canceled attempts do not block it. This also recovers clients missing from GitHub's success history. The hosted OTA always retains the candidate's source commit even when its client was built from an older commit.
+Development selects `auto` on protected pushes and processes Android and iOS concurrently. Native fingerprint changes select a client check; mobile input or public-environment changes select a development OTA. Before submitting a build, the client check searches EAS for the full fingerprint/runtime and matching project, application identity, platform, development profile and internal distribution. It reuses a finished, unexpired client across commits or waits for a matching build already in progress. Only a missing compatible client starts a new build; failed or canceled attempts do not block it. This also recovers clients missing from GitHub's success history. The hosted OTA always retains the candidate's source commit even when its client was built from an older commit.
 
 A client check also selects a matching bundle. Successful build and update baselines are independent, so an OTA failure does not erase a completed client and unchanged mobile inputs perform neither provider operation. The first run establishes these separate development baselines, reusing existing compatible EAS clients where available. Manual `build` still explicitly builds its requested source; manual `build`/`update` and local previews remain isolated and do not advance automatic baselines.
-
-After every platform succeeds, **Approve tested development candidate for beta** waits on `promotionEnvironment`. The toolkit rejects a missing reviewer rule rather than silently proceeding. Use the summary's install/update links and exact source commit to test, then approve that run. Dev candidates use the existing backend; server changes are delivered after approval. Rejecting or leaving the gate pending does not deliver beta. New merges can continue Dev preparation while earlier candidates wait; the approved run retains its original commit. Post-approval delivery is serialized and reads fresh release history before selecting server, native and OTA work. Existing delivery environment protections still apply.
 
 For channel updates, the publisher uses the declared EAS channel (created and linked by EAS when absent). Only the workflow commit may target it; arbitrary source previews cannot overwrite it. The Dev binary keeps its fingerprint runtime and launcher, so testers open a compatible hosted update through its dashboard QR code or the client's Updates tab. This does not turn a Dev binary into a release-mode app or replace final beta validation.

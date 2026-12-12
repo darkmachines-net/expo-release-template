@@ -1,4 +1,4 @@
-/** @file Verify Git inputs, scoped toolkit pins, retry artifact identity, partial native output and credential isolation. */
+/** @file Verify Git inputs, scoped toolkit pins, retry artifact identity, partial native output and credential isolation under the staged release contract. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -7,7 +7,7 @@ import { trackedIdentity, inputIdentity, sourceEnvironment, seal, verify, invent
 import { hostedIdentity, nativeArtifacts } from '../src/worker.mjs';
 import { verifyPlan, verifyPins, loadConfig } from '../src/consumer/config.mjs';
 import { fingerprintTransform, runtimeVersion } from '../src/consumer/expo.cjs';
-import { repository, temporary, config, plan } from './helpers.mjs';
+import { writeFixture, repository, temporary, config, plan } from './helpers.mjs';
 
 test('tracked inputs detect binary changes, deleted paths and file renames', t => {
   const repo = repository(t);
@@ -71,7 +71,7 @@ test('artifacts are bound to current run, source, toolkit, target and exact byte
   const receipt = seal(directory, value, 'ota/android');
   t.after(() => fs.rmSync(`${directory}.json`, { force: true }));
   assert.deepEqual(verify(directory, value, 'ota/android'), receipt);
-  for (const key of ['run', 'source', 'toolkit']) assert.throws(() => verify(directory, { ...value, [key]: 'different' }, 'ota/android'), /identity/);
+  for (const key of ['run', 'source', 'workflowSource', 'toolkit']) assert.throws(() => verify(directory, { ...value, [key]: 'different' }, 'ota/android'), /identity/);
   assert.throws(() => verify(directory, value, 'ota/ios'), /identity/);
   fs.writeFileSync(path.join(directory, 'bundle.bin'), Buffer.from([0, 1, 3]));
   assert.throws(() => verify(directory, value, 'ota/android'), /digest/);
@@ -120,7 +120,7 @@ test('source processes never inherit publication or signing variables', () => {
 });
 
 test('publish context accepts retries of the same protected default-branch dispatch', () => {
-  const env = { GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', GITHUB_REPOSITORY: 'owner/app',
+  const env = { GITHUB_REF_PROTECTED: 'true', GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', GITHUB_REPOSITORY: 'owner/app',
     GITHUB_SHA: 'a'.repeat(40), TOOLKIT_SHA: 'c'.repeat(40), GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1' };
   assert.equal(hostedIdentity(config(), env).source, env.GITHUB_SHA);
   assert.deepEqual(hostedIdentity(config(), { ...env, GITHUB_RUN_ATTEMPT: '2' }), hostedIdentity(config(), env));
@@ -150,9 +150,9 @@ test('the organization-scoped package and lock must use the workflow full SHA', 
 
 test('configuration rejects legacy graph fields and unsafe paths', t => {
   const root = temporary(t), value = config(); delete value.mobile.platforms;
-  writeJson(path.join(root, 'release.config.json'), value); assert.equal(loadConfig(root).schemaVersion, 3);
-  value.stages = []; writeJson(path.join(root, 'release.config.json'), value); assert.throws(() => loadConfig(root), /Invalid/);
-  delete value.stages; value.metadataFiles = ['../outside']; writeJson(path.join(root, 'release.config.json'), value);
+  writeFixture(root, value); assert.equal(loadConfig(root).schemaVersion, 3);
+  value.stages = []; writeFixture(root, value); assert.throws(() => loadConfig(root), /Invalid/);
+  delete value.stages; value.metadataFiles = ['../outside']; writeFixture(root, value);
   assert.throws(() => loadConfig(root), /escapes/); assert.throws(() => within(root, '../outside'), /escapes/);
   assert.equal(hash({ a: 1, b: 2 }), hash({ b: 2, a: 1 }));
 });

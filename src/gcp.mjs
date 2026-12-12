@@ -1,4 +1,4 @@
-/** @file Deploys immutable API and optional worker images through migrations, strict readiness checks, and revision-pinned Hosting. */
+/** @file Verify GCP revisions and publish pinned Hosting with the declared API cache policy. */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,7 +33,7 @@ export function runtimeImage(image, manifest) {
   return image.split('@')[0] + '@' + platform[0].digest;
 }
 
-/** Execute once per unconfirmed deployment attempt; never roll back a database or publish Hosting before readiness. */
+/** Deploy the verified image once, checking readiness before publishing pinned Hosting and optional no-store headers. */
 export async function deployGcp(spec, published, plan, env = process.env, execute = run, fetcher = fetch) {
   const value = gcpInputs(spec, published, plan), directory = fs.mkdtempSync(path.join(os.tmpdir(), 'expo-gcp-'));
   let resolvedImage;
@@ -78,7 +78,8 @@ export async function deployGcp(spec, published, plan, env = process.env, execut
     await health(url, api.revision);
     cloud(['run', 'services', 'update-traffic', spec.api, `--region=${spec.region}`, `--to-revisions=${api.revision}=100`]);
     fs.mkdirSync(path.join(directory, 'public'));
-    fs.writeFileSync(path.join(directory, 'firebase.json'), JSON.stringify({ hosting: { site: spec.hostingSite, public: 'public', rewrites: [{ source: '**', run: { serviceId: spec.api, region: spec.region, pinTag: true } }] } }));
+    fs.writeFileSync(path.join(directory, 'firebase.json'), JSON.stringify({ hosting: { site: spec.hostingSite, public: 'public',
+      ...(spec.noStoreApi ? { headers: [{ source: '/api/**', headers: [{ key: 'Cache-Control', value: 'no-store' }] }] } : {}), rewrites: [{ source: '**', run: { serviceId: spec.api, region: spec.region, pinTag: true } }] } }));
     command('firebase', ['deploy', '--only', 'hosting', '--project', spec.project, '--config', path.join(directory, 'firebase.json'), '--non-interactive', '--json'], { cwd: directory });
     assert(ready(spec.api).revision === api.revision, 'API changed during Hosting publication.');
     await health(spec.origin, api.revision);

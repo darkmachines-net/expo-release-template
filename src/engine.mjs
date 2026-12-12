@@ -1,4 +1,4 @@
-/** @file Dependency-free component selection and unconditional configured infrastructure checks, independent of prior failures. */
+/** @file Select releases from shared live server evidence and independent native and OTA successes. */
 
 /** Require a release invariant before returning a decision. */
 export function assert(condition, message) {
@@ -63,22 +63,26 @@ export function selectRelease(config, profile, observation, history = {}, rebuil
   const mobileVersion = config.mobile ? (bump ? increment(mobileFloor, bump) : mobileFloor) : null;
   const ota = !breaking && config.mobile?.targets.every(compatible)
     ? config.mobile.platforms.filter(platform => native || changedPlatforms.includes(platform)) : [];
-  const server = !!config.server && (baselines[`${profile}/deploy/server`]?.input !== observation.server
+  const server = !!config.server && ((history.deployed ?? baselines[`${profile}/deploy/server`])?.input !== observation.server
     || (native && config.server.metadataOnNative === true));
-  const terraform = !!config.profiles[profile].terraform;
+  const terraform = !!config.terraform;
   const pair = native && config.mobile.pairCodeFloor !== undefined
     ? nextPair(Math.max(config.mobile.pairCodeFloor, history.mobile?.pairCodeFloor ?? 0)) : null;
-  const operations = [
+  const plan = { format: 3, profile, server, native, ota, bump, runtime, pair, terraform,
+    versions: { server: server ? increment(serverFloor, 'patch') : serverFloor ?? null, mobile: mobileVersion },
+    observation, noop: !server && !mobileChanged && !terraform,
+  };
+  return { ...plan, operations: operationsFor(config, plan) };
+}
+
+/** Enumerate required provider operations for selection and independent beta receipt verification. */
+export function operationsFor(config, { profile, server, native, ota, terraform }) {
+  return [
     ...(terraform ? ['apply/terraform'] : []),
     ...(server ? ['publish/server', 'deploy/server'] : []),
     ...(native ? config.mobile.targets.flatMap(t => [`build/${t.id}`, ...(config.profiles[profile].submit ? [`submit/${t.id}`] : [])]) : []),
     ...ota.map(platform => `ota/${platform}`),
   ].map(key => `${profile}/${key}`);
-  return {
-    format: 3, profile, server, native, ota, bump, runtime, pair, operations, terraform,
-    versions: { server: server ? increment(serverFloor, 'patch') : serverFloor ?? null, mobile: mobileVersion },
-    observation, noop: !server && !mobileChanged && !terraform,
-  };
 }
 
 /** Reject a publication that tries to reuse a runtime for different native compatibility. */
