@@ -1,4 +1,4 @@
-/** @file Mixed Android/iOS builds preserve paired signing, counters, profile destinations and independent completion under the staged release contract. */
+/** @file Verify mixed Android/iOS signing, counters and independent submission evidence per profile and target. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -9,7 +9,7 @@ import { commandBuild } from '../src/build.mjs';
 import { verifyBuild, verifyBuildFloors, submit } from '../src/eas.mjs';
 import { writeJson, seal } from '../src/io.mjs';
 import { selectRelease } from '../src/engine.mjs';
-import { writeFixture, config, plan, temporary } from './helpers.mjs';
+import { writeFixture, config, plan, temporary, history } from './helpers.mjs';
 
 /** Model Calibrate's command-built phone/watch pair and cloud-built iOS sibling. */
 function mixed() {
@@ -116,11 +116,13 @@ test('internal and production keep separate successes while consuming one shared
   value.profiles.internal = { ...value.profiles.production, environment: 'preview', channel: 'internal', approvalEnvironment: 'preview' };
   const observation = plan().observation;
   observation.fingerprints.internal = observation.fingerprints.production;
-  const history = { mobile: { version: '1.0.0', family: observation.family, pairCodeFloor: 24 }, baselines: {} };
-  for (const target of value.mobile.targets) history.baselines[`production/build/${target.id}`] = { runtime: '1', fingerprint: observation.fingerprints.production[target.platform] };
-  for (const platform of ['android', 'ios']) history.baselines[`production/js/${platform}`] = { input: observation.js[platform] };
-  assert.equal(selectRelease(value, 'production', observation, history).native, false);
-  const internal = selectRelease(value, 'internal', observation, history);
+  const previous = history(value.mobile.targets);
+  previous.mobile.pairCodeFloor = 24;
+  assert.equal(selectRelease(value, 'production', observation, previous).native, false);
+  delete previous.baselines['production/submit/wear'];
+  const retry = selectRelease(value, 'production', observation, previous);
+  assert.equal(retry.native, true); assert.deepEqual(retry.pair, [25, 26]);
+  const internal = selectRelease(value, 'internal', observation, previous);
   assert.equal(internal.native, true); assert.deepEqual(internal.pair, [25, 26]);
   assert.ok(internal.operations.every(operation => operation.startsWith('internal/')));
 });

@@ -1,4 +1,4 @@
-/** @file Select releases from shared live server evidence and independent native and OTA successes. */
+/** @file Select releases from shared server evidence and per-profile build, submission and OTA successes. */
 
 /** Require a release invariant before returning a decision. */
 export function assert(condition, message) {
@@ -37,7 +37,8 @@ export function nextPair(floor) {
 /**
  * Select three fixed paths from successful target baselines and immutable reservations.
  * A repository has one mobile version; profiles retain their own delivery baselines.
- * Native compatibility follows the latest reserved family, not submission or workflow success.
+ * The latest reserved family sets the runtime. Confirmed builds determine OTA compatibility.
+ * Store profiles also need a confirmed submission of each target's latest build to skip native delivery.
  * Failed or unacknowledged operations never prevent a fresh release from being selected.
  * Configured Terraform checks live drift on every delivery without forcing application version bumps.
  */
@@ -50,18 +51,22 @@ export function selectRelease(config, profile, observation, history = {}, rebuil
   const serverFloor = config.server && floor('server', config.server.versionFloor);
   const breaking = !!config.mobile && (!history.mobile || history.mobile.family !== observation.family);
   const runtime = config.mobile ? String(versionParts(breaking ? increment(mobileFloor, 'major') : mobileFloor)[0]) : null;
-  /** Require a successful build baseline for this profile, runtime and target fingerprint. */
-  const compatible = target => {
+  const compatible = !breaking && config.mobile?.targets.every(target => {
     const previous = baselines[`${profile}/build/${target.id}`];
     return previous?.runtime === runtime && previous.fingerprint === observation.fingerprints[profile][target.platform];
-  };
-  const native = !!config.mobile && (breaking || rebuild || config.mobile.targets.some(target => !compatible(target)));
+  });
+  // Job retries share a run and build commit. An older submission on the same runtime cannot cover a newer build.
+  const submitted = !config.profiles[profile].submit || config.mobile?.targets.every(target => {
+    const build = baselines[`${profile}/build/${target.id}`], submission = baselines[`${profile}/submit/${target.id}`];
+    return build?.run && build.build && submission?.run === build.run && submission.build === build.build;
+  });
+  const native = !!config.mobile && (rebuild || !compatible || !submitted);
   const changedPlatforms = config.mobile?.platforms.filter(platform =>
     baselines[`${profile}/js/${platform}`]?.input !== observation.js[platform]) ?? [];
   const mobileChanged = native || changedPlatforms.length > 0;
   const bump = !mobileChanged ? null : breaking ? 'major' : native ? 'minor' : 'patch';
   const mobileVersion = config.mobile ? (bump ? increment(mobileFloor, bump) : mobileFloor) : null;
-  const ota = !breaking && config.mobile?.targets.every(compatible)
+  const ota = compatible
     ? config.mobile.platforms.filter(platform => native || changedPlatforms.includes(platform)) : [];
   const server = !!config.server && ((history.deployed ?? baselines[`${profile}/deploy/server`])?.input !== observation.server
     || (native && config.server.metadataOnNative === true));

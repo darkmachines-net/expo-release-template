@@ -1,4 +1,4 @@
-/** @file Current-format reservations and successful-baseline fixtures without provider credentials or release operations under the staged release contract. */
+/** @file Provide release fixtures with matching build and submission records and isolated consumer repositories. */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,12 +22,14 @@ export function observation() {
     fingerprints: { production: { android: 'a'.repeat(40), ios: 'b'.repeat(40) } } };
 }
 
-/** Return a successful native release's current-runtime baselines without any historical failure gate. */
-export function history() {
+/** Model a fully submitted production release, including distinct targets that share one platform. */
+export function history(targets = config().mobile.targets) {
   const value = { mobile: { version: '1.0.0', family: 'family-A' }, server: { version: '1.2.4' }, baselines: {} };
   value.baselines['production/deploy/server'] = { input: 'server-A' };
-  for (const platform of ['android', 'ios']) {
-    value.baselines[`production/build/${platform}`] = { runtime: '1', fingerprint: observation().fingerprints.production[platform] };
+  for (const { id, platform } of targets) {
+    const binary = { run: '123', build: 'b'.repeat(40), runtime: '1', fingerprint: observation().fingerprints.production[platform] };
+    value.baselines[`production/build/${id}`] = binary;
+    value.baselines[`production/submit/${id}`] = { ...binary };
     value.baselines[`production/js/${platform}`] = { input: 'js-A' };
   }
   return value;

@@ -1,4 +1,4 @@
-/** @file Independent application selection, unconditional infrastructure checks and compatibility across failed or successful builds under the staged release contract. */
+/** @file Verify release selection across native compatibility, store delivery, OTA changes and infrastructure checks. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { selectRelease, increment, nextPair, compareVersions, assertCompatible } from '../src/engine.mjs';
@@ -69,14 +69,14 @@ test('a bundle importing a new native module cannot target old clients, even aft
   assert.equal(retry.runtime, '2'); assert.equal(retry.native, true); assert.deepEqual(retry.ota, []);
   for (const platform of ['android', 'ios']) {
     const stale = previous.baselines[`production/build/${platform}`];
-    const required = { runtime: retry.runtime, fingerprint: input.fingerprints.production[platform] };
+    const required = { runtime: retry.runtime, fingerprint: input.fingerprints.production[platform], run: '124', build: 'c'.repeat(40) };
     assert.throws(() => assertCompatible(stale, required), /compatibility/);
     assert.throws(() => assertCompatible({ ...stale, runtime: required.runtime }, required), /compatibility/);
     previous.baselines[`production/build/${platform}`] = required;
   }
   // Only confirmed matching native builds make the new bundle eligible for that runtime.
   const compatible = selectRelease(config(), 'production', input, previous);
-  assert.equal(compatible.native, false); assert.deepEqual(compatible.ota, ['android', 'ios']);
+  assert.equal(compatible.native, true); assert.deepEqual(compatible.ota, ['android', 'ios']);
 });
 
 test('requested compatible rebuild allocates minor and OTA for the same runtime', () => {
@@ -115,10 +115,24 @@ test('failed first binary release retries with consumed major and new minor', ()
   assert.equal(result.native, true); assert.equal(result.versions.mobile, '1.1.0'); assert.deepEqual(result.ota, []);
 });
 
-test('native build success establishes compatibility without store completion', () => {
-  const previous = history();
-  const input = observation(); input.js.ios = 'new';
-  const result = selectRelease(config(), 'production', input, previous);
+test('submission must match the exact run and build even within one runtime', () => {
+  for (const mismatch of [{ run: '124' }, { build: 'c'.repeat(40) }, { run: undefined, build: undefined }]) {
+    const previous = history();
+    Object.assign(previous.baselines['production/build/ios'], mismatch);
+    const result = selectRelease(config(), 'production', observation(), previous);
+    assert.equal(result.native, true); assert.equal(result.bump, 'minor');
+    assert.deepEqual(result.ota, ['android', 'ios']);
+  }
+});
+
+test('build-only profiles can skip native work and publish compatible OTA without submission', () => {
+  const previous = history(), input = observation(), value = config();
+  value.profiles.production.submit = false;
+  delete previous.baselines['production/submit/android'];
+  delete previous.baselines['production/submit/ios'];
+  assert.equal(selectRelease(value, 'production', input, previous).noop, true);
+  input.js.ios = 'new';
+  const result = selectRelease(value, 'production', input, previous);
   assert.deepEqual(result.ota, ['ios']); assert.equal(result.native, false);
 });
 

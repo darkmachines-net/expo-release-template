@@ -42,13 +42,15 @@ Normal production uses the selected beta’s application source, with workflow e
 | Work | Mobile version | Action |
 | --- | --- | --- |
 | Native fingerprint changed, including first cutover | Next major | Build every enabled platform; runtime is the new major |
-| Compatible binary rebuild requested | Next minor | Build binaries and publish OTA for the same runtime |
+| Compatible rebuild requested or a required submission is missing | Next minor | Build binaries and publish OTA for the same runtime |
 | JS/assets changed with compatible native inputs | Next patch | OTA for affected platforms |
 | No relevant application changes | Unchanged | No application release work |
 
 There is one mobile semantic version across platforms. Expo runtime is an explicit string such as `"2"`. Binaries 2.0.0 and 2.1.0 can receive bundle version 2.1.1 when their native compatibility is unchanged. Installed binaries keep their original binary version; OTA metadata carries the newer bundle release version. A changed fingerprint always starts a new major. OTA never backports to a different runtime.
 
-The server has an independent patch version and one confirmed deployment baseline shared across profiles. Git input sets retain binary changes, deletions, lockfiles and shared packages. Baselines belong to each successful target, independent of the overall workflow conclusion. Native compatibility belongs to successful builds, independently of store submission status. Calibrate additionally deploys its diagnostic server metadata when producing a new native version. When a compatible rebuild includes an OTA, only confirmed OTA publication advances its bundle baseline.
+Successful builds establish native compatibility. For profiles with `submit: true`, each target also needs a successful submission from the same run and build commit as its latest successful build. If any submission is missing, a fresh dispatch builds and submits all targets with a new version, even when the source is unchanged. This can repeat a sibling target's successful delivery. Use a job retry to finish the original release with its existing artifacts. Profiles with `submit: false` finish native delivery at build success.
+
+The server has an independent patch version and one confirmed deployment baseline shared across profiles. Git input sets retain binary changes, deletions, lockfiles and shared packages. Baselines belong to each successful target, independent of the overall workflow conclusion. Calibrate additionally deploys its diagnostic server metadata when producing a new native version. When a compatible rebuild includes an OTA, only confirmed OTA publication advances its bundle baseline.
 
 The workflow stamps a detached child commit of the selected source and reserves annotated tags under `expo-release/v3/`. Failed reservations consume their versions. GitHub job retries reuse the same plan and versions, restore completed artifacts and skip confirmed provider operations. Failed or interrupted operations do not block a fresh dispatch or require manual cleanup; only confirmed successes advance baselines. A lost provider acknowledgement can therefore cause redundant work in a later release. The workflow never changes the default branch or opens a version PR. Calibrate's one exception reserves an odd phone/even watch build-number pair above all prior reservations and the verified seed floor.
 

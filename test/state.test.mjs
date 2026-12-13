@@ -1,4 +1,4 @@
-/** @file Immutable application/infrastructure retries, independent baselines and bounded GitHub reads without repeated writes under the staged release contract. */
+/** @file Verify release retries, independent build and delivery baselines, and bounded GitHub reads without repeated writes. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { github, historyFrom, reserve, begin, complete, operationPayload, loadHistory, perform, receipt } from '../src/github.mjs';
@@ -212,7 +212,8 @@ test('partial failures consume reservations while fresh mixed releases use only 
     const failed = ['publish/server', 'deploy/server', 'build/android', 'submit/ios', 'ota/android'].map(operation => ({
       id: 9, payload: { ...operationPayload(old, operation), input: 'unconfirmed', bundleInput: 'unconfirmed' }, state
     }));
-    const successful = ['deploy/server', 'build/android', 'build/ios'].map(operation => ({ payload: operationPayload(old, operation), state: 'success' }));
+    const successful = ['deploy/server', 'build/android', 'build/ios', 'submit/android', 'submit/ios']
+      .map(operation => ({ payload: operationPayload(old, operation), state: 'success' }));
     const history = historyFrom([reservation], [...failed, ...successful]);
     const selection = selectRelease(old.config, old.profile, input, history);
     assert.deepEqual(selection.versions, { server: '1.2.10', mobile: '1.0.9' });
@@ -226,6 +227,28 @@ test('partial failures consume reservations while fresh mixed releases use only 
     assert.equal(await begin(fake, next, 'ota/android'), 43);
     assert.ok(fake.calls.filter(call => call[0] === 'POST').every(call => call[2].payload.run === '124'));
   }
+});
+
+test('fresh dispatch after blocked submissions rebuilds even with unchanged embedded bundles', () => {
+  const value = plan(), { config, observation, profile } = value;
+  const reservation = { ...value, family: observation.family };
+  const builds = ['build/android', 'build/ios'].map(operation => ({ payload: operationPayload(value, operation), state: 'success' }));
+  const submitted = ['submit/android', 'submit/ios'].map(operation => ({ payload: operationPayload(value, operation), state: 'success' }));
+  for (const submissions of [[], [submitted[0]], [submitted[0], { ...submitted[1], state: 'pending' }],
+    [submitted[0], { ...submitted[1], state: 'failure' }]]) {
+    const previous = historyFrom([reservation], [...submissions, ...builds]);
+    const fresh = selectRelease(config, profile, observation, previous);
+    assert.equal(fresh.native, true);
+    assert.equal(fresh.versions.mobile, '1.1.0');
+    assert.deepEqual(fresh.ota, ['android', 'ios']);
+    assert.ok(fresh.operations.includes('production/submit/android'));
+    assert.ok(fresh.operations.includes('production/submit/ios'));
+  }
+  const delivered = historyFrom([reservation], [...submitted, ...builds]);
+  const next = selectRelease(config, profile, observation, delivered);
+  assert.equal(next.native, false);
+  assert.deepEqual(next.ota, []);
+  assert.equal(next.server, true);
 });
 
 test('an interrupted native cutover can rebuild with new versions and paired codes without inventing compatibility', () => {
@@ -553,17 +576,18 @@ test('production takes one completed beta source with matching configuration and
 test('a successful compatible build cannot hide a failed OTA and the latest deployed server crosses profiles', () => {
   const cfg = config(), obs = observation(), previous = history();
   obs.js.android = 'new-js';
-  const value = plan({ ...selectRelease(cfg, 'production', obs, previous, true) });
+  const value = plan({ ...selectRelease(cfg, 'production', obs, previous, true), run: '124', build: 'c'.repeat(40) });
   const states = historyFrom([], [
     { state: 'failure', payload: operationPayload(value, 'ota/android') },
     { state: 'success', payload: operationPayload(value, 'build/android') },
+    { state: 'success', payload: operationPayload(value, 'submit/android') },
     { state: 'success', payload: { ...operationPayload(value, 'deploy/server'), key: 'beta/deploy/server' } },
     { state: 'failure', payload: { ...operationPayload(value, 'submit/ios'), version: '4.0.0' } },
-    { state: 'success', payload: { ...operationPayload(value, 'submit/ios'), version: '3.0.0' } }
+    { state: 'success', payload: operationPayload(plan(), 'submit/ios') }
   ]);
   Object.assign(previous.baselines, states.baselines);
   previous.baselines['production/deploy/server'] = { input: 'old' };
   const fresh = selectRelease(cfg, 'production', obs, { ...previous, deployed: states.deployed });
   assert.equal(fresh.server, false); assert.equal(fresh.native, false); assert.deepEqual(fresh.ota, ['android']);
-  assert.deepEqual(states.versions.ios, ['3.0.0']);
+  assert.deepEqual(states.versions.ios, ['1.0.0']);
 });
